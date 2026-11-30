@@ -106,7 +106,7 @@ async function checkFabListing() {
      try{
        const submit=choice=>rpc("queueListing",{token:result.token,selection:selectionRequest(choice),recipe});
        const transfer=await submit(requested);
-       handleVariantResult(asset,requested,transfer,submit);
+       handleVariantResult(asset,requested,transfer,submit,recipe);
        status.textContent=tr(transfer.message);
        if(transfer.state==="cached"||transfer.state==="queued")dialog.close();
      }catch(e){

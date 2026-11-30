@@ -1,6 +1,15 @@
 "use strict";
 let uiLang=localStorage.getItem("fab-language")||"zh-CN";
 const phrases={
+"需要选择贴图":"Choose textures","请选择模型使用的贴图包":"Choose a texture pack for this model",
+"保留此槽的原材质":"Keep this slot's original material","额外贴图未能联网核对":"Additional textures could not be checked online",
+"正在补贴图":"Downloading missing textures","选择本地贴图包":"Choose a local texture pack",
+"重新核对贴图":"Check textures again","仅导入几何体":"Import geometry only","请选择材质槽的贴图":"Choose textures for the material slot",
+"模型引用的贴图未随文件提供":"The model references images missing from its package",
+"Fab 没有提供可自动匹配的贴图包":"Fab has no matching texture pack",
+"附件没有本次启用的贴图通道":"The attachment has none of the enabled texture channels",
+"无法核对 Fab 贴图，可以重试或选择本地贴图包":"Could not check Fab textures. Retry or choose a local pack.",
+"Fab 尚未确认此账号拥有贴图，可以重试或选择本地贴图包":"Fab could not confirm ownership. Retry or choose a local pack.",
 "打开下载目录":"Open downloads folder",
 "探索 Fab":"Explore Fab","我的 Fab 库":"My Fab Library","粘贴 Fab 链接":"Paste Fab link","Fab 商品链接":"Fab product link","定位资产":"Find asset",
 "导入 Bridge 资产":"Import Bridge assets","管理 Bridge 素材库":"Manage Bridge library","Bridge 资产":"Bridge assets",
@@ -64,10 +73,11 @@ const phrases={
 "更换接口线路后可能需要重新登录 Epic。活动下载会沿原线路完成。":"Changing the API connection may require signing in again. Active downloads finish on their existing connection.",
 "共享下载目录":"Shared download folder","浏览封面缓存上限":"Preview cache limit","清理浏览封面":"Clear browsing previews","复制脱敏诊断":"Copy diagnostics","本页默认值":"Reset this tab","保存设置":"Save settings",
 "Fab 下载库":"Fab download library","待切换目录 · ":"Pending folder · ","现有任务完成后自动切换下载库":"The download library will switch after current tasks finish","目录切换后，已有文件和暂停任务保留在原库。":"Existing files and paused tasks remain in their original library.",
+"下载包位置 · 所有工程共用":"Download folder · All projects","选择共享下载文件夹":"Choose the shared download folder","选择文件夹":"Choose folder","保存设置后使用新目录，已有文件和暂停任务保留在原库。":"Save settings to use this folder. Existing files and paused tasks stay in the previous folder.",
 "正在切换下载库，请待当前任务完成后重试":"The download library is switching. Try again after current tasks finish.","正在切换 Fab 下载库…":"Switching the Fab download library…","Fab 下载库已切换 · ":"Fab download library switched · ","无法切换 Fab 下载库 · ":"Couldn't switch the Fab download library · ","无法使用 Fab 下载库 · ":"Couldn't use the Fab download library · ","请选择绝对路径作为共享下载库":"Enter an absolute path for the shared library.","无法保存 Blender 首选项":"Couldn't save Blender preferences","新 Fab 窗口启动失败":"The new Fab window did not start","等待新 Fab 窗口启动超时":"The new Fab window took too long to start","原窗口重开失败":"Couldn't reopen the original Fab window",
 "跟随系统":"System","指定代理":"Custom proxy","直连":"Direct","未检测到":"None detected","重试":"Retry","正在读取子分类…":"Loading categories…","正在读取…":"Loading…","正在测量…":"Testing…","暂无预览":"Preview unavailable","没有匹配的资产":"No matching assets","按加入顺序下载":"Downloads run in queue order","队列为空":"No downloads queued",
 "回到顶部":"Back to top","正在加载更多…":"Loading more…","正在更新缓存预览…":"Refreshing cached previews…","已显示全部 {count} 项":"All {count} assets shown","资产列表游标无效":"Invalid asset list cursor",
-"⚙ 导入设置":"⚙ Import","核心 PBR 贴图":"Core PBR Maps","扩展贴图通道":"Additional Maps","Blender 材质节点":"Blender Material Nodes","默认档位":"Default Preset","材质与贴花尺寸":"Material and decal size","模型预设":"Model preset","低":"Low","中":"Med","高":"High","获取并导入":"Get and import","仅下载":"Download only","此贴图通道未在导入设置中启用":"This channel is disabled in Import settings","在导入设置中启用":"Enable this channel in Import settings",
+"⚙ 默认导入设置":"⚙ Import defaults","核心 PBR 贴图":"Core PBR Maps","扩展贴图通道":"Additional Maps","Blender 材质节点":"Blender Material Nodes","默认档位":"Default Preset","材质与贴花尺寸":"Material and decal size","模型预设":"Model preset","低":"Low","中":"Med","高":"High","获取并导入":"Get and import","仅下载":"Download only","此贴图通道未在本次导入中启用":"This channel is disabled for this import","贴花需要透明度":"Decals require alpha",
 "真置换按 BOTH 写入材质，Cycles 与 Blender 5.3 EEVEE 均可产生几何位移，请按需添加细分。":"Displacement uses Blender's Displacement and Bump mode. Cycles and Blender 5.3 EEVEE can displace the mesh. Subdivide it as needed.",
 "贴图勾选决定本地解包与自动连线，不改变 Fab 整包 ZIP 下载体积。":"Texture choices control extraction and material links. Fab downloads the full ZIP.",
 "自动":"Auto","可用文件":"Available files","首选模型精度":"Preferred mesh detail","默认模型精度":"Default mesh detail","低模":"Low","中模":"Med","高模":"High","原版":"Original",

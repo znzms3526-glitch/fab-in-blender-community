@@ -95,9 +95,68 @@ def model_materials(objects):
     return {slot.material for obj in objects for slot in obj.material_slots if slot.material}
 
 
+def verify_optional_only_size(work):
+    root = work/"optional-source"
+    folder = manifest(root, "qa-extra", "Extra channel", "surface")
+    image = folder/"qa-extra_Height.png"
+    png(image, 512, 512, (128, 128, 128))
+    lib = bridge.BridgeLibrary(work/"optional-cache", threading.Event())
+    lib.start(root)
+    lib.worker.join(30)
+    model, = lib.detail("bridge:qa-extra")["models"]
+    size, = model["sizes"]
+    assert tuple(size["pixels"]) == (512, 512)
+    try:
+        lib.request("bridge:qa-extra", model["id"], size["id"])
+    except ValueError as exc:
+        assert "已启用" in str(exc)
+    else:
+        raise AssertionError("An unselected extra map was staged")
+    request = lib.request("bridge:qa-extra", model["id"], size["id"],
+                          dict(channels=["Height"], heightMode="bump", modelTier="high"))
+    assert request["files"] == [image.name]
+
+
+def verify_embedded_bridge_glb(work):
+    root = work / "embedded-source"
+    folder = manifest(root, "qa-glb", "Authored GLB", "3d")
+    small = folder / "qa-glb_1K_Albedo.png"
+    large = folder / "qa-glb_2K_Albedo.png"
+    png(small, 64, 64, (130, 100, 90))
+    png(large, 128, 128, (70, 120, 140))
+    bpy.ops.mesh.primitive_plane_add()
+    original = bpy.context.object
+    mat = bpy.data.materials.new("Bridge authored material")
+    mat.use_nodes = True
+    node = mat.node_tree.nodes.new("ShaderNodeTexImage")
+    node.image = bpy.data.images.load(str(small), check_existing=False)
+    shader = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    mat.node_tree.links.new(node.outputs["Color"], shader.inputs["Base Color"])
+    original.data.materials.append(mat)
+    bpy.ops.export_scene.gltf(filepath=str(folder / "qa-glb_LOD0.glb"), export_format="GLB", use_selection=True)
+    bpy.data.objects.remove(original, do_unlink=True)
+    small.unlink()
+    lib = bridge.BridgeLibrary(work/"embedded-cache", threading.Event())
+    lib.start(root)
+    lib.worker.join(30)
+    model, = lib.detail("bridge:qa-glb")["models"]
+    assert {tuple(size["pixels"]) for size in model["sizes"]} == {(64,64),(128,128)}
+    request = lib.request("bridge:qa-glb", model["id"], "128x128",
+                          dict(channels=["Base Color"], heightMode="off", modelTier="high", mapping=False))
+    assert request["bridgeTextureVariant"] and request["source"]["textureSizes"] == [[128,128]]
+    project = work/"glb-project"
+    project.mkdir()
+    bpy.ops.wm.save_as_mainfile(filepath=str(project/"authored.blend"))
+    paths = project_assets.stage_request(lib.cache, project, request)
+    objects = project_assets.place(bpy.context, paths, request)
+    assert image_sizes(model_materials(objects)) == {(128,128)}
+    assert not request["_import_summary"]["fallback"]
+
+
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 with tempfile.TemporaryDirectory(prefix="bridgeqa-", dir=Path(__file__).resolve().parent) as directory:
     work = Path(directory).resolve()
+    verify_optional_only_size(work)
     project = work / "project"
     project.mkdir()
     box = work / "ipc"
@@ -139,7 +198,19 @@ with tempfile.TemporaryDirectory(prefix="bridgeqa-", dir=Path(__file__).resolve(
             if not args:
                 assert {m["fmt"] for m in variants(app, model_uid)} == {"FBX", "GLB"}
             assert set(app.handle(dict(op="presence", scope="local", source="bridge", values=[]))["found"]) == {"3d-model", "material"}
-            assert app.handle(dict(op="cover", uid=model_uid)).startswith("https://covers.invalid/")
+            model_card = next(row for row in rows if row["uid"] == model_uid)
+            material_card = next(row for row in rows if row["uid"] == material_uid)
+            assert {m["lod"] for m in model_card["bridgeModels"]} == {0, 1}
+            assert material_card["bridgeModels"] == variants(app, material_uid)
+            with patch.object(bridge, "variant_plans", side_effect=AssertionError("recomputed an indexed variant")):
+                app.handle(dict(op="page", scope="local", source="bridge", cursor="", viewSession="bridge-qa"))
+            url = app.handle(dict(op="cover", uid=model_uid))
+            assert url.startswith("https://covers.invalid/") and url.endswith(".img")
+            assert (cache / "previews" / url.rsplit("/", 1)[1]).read_bytes().startswith((b"\x89PNG", b"\xff\xd8"))
+            assert app.handle(dict(op="card", uid=model_uid))["thumb"] == url
+            if not args:
+                assert not app.handle(dict(op="cover", uid=material_uid))
+                assert not app.handle(dict(op="card", uid=material_uid))["thumb"]
             app.handle(dict(op="favorite", uid=model_uid, on=True))
             app.handle(dict(op="bridgeScan"))
             assert wait_for_scan(app)["assets"] == 2
@@ -188,8 +259,11 @@ with tempfile.TemporaryDirectory(prefix="bridgeqa-", dir=Path(__file__).resolve(
             assert len(unique) == 2
             if not args:
                 glb = next(m for m in variants(app, model_uid) if m["fmt"] == "GLB")
-                glb_request = send(app, model_uid, glb["id"], "4096x4096")
-                glb_paths = storage.stage(cache, project, glb_request)
+                # The card includes the user's recipe. Its external size must also apply to GLB.
+                app.handle(dict(op="bridgeImport", uid=model_uid, model=glb["id"], size="4096x4096", recipe={}))
+                glb_request = take_request(app)
+                assert glb_request["bridgeTextureVariant"] and glb_request["source"]["k"] == 4
+                glb_paths = project_assets.stage_request(cache, project, glb_request)
                 glb_objects = project_assets.place(bpy.context, glb_paths, glb_request)
                 assert glb_objects and image_sizes(model_materials(glb_objects)) == {(4096, 4096)}
             assert not list((cache / "packages").glob("*")), "Bridge copied files into download cache"
@@ -243,6 +317,8 @@ with tempfile.TemporaryDirectory(prefix="bridgeqa-", dir=Path(__file__).resolve(
             app.handle(dict(op="bridgeRemove"))
             assert not app.handle(dict(op="page", scope="local", source="bridge"))["items"]
             assert (moved / "Downloaded").is_dir() and all(path.is_file() for path in exported)
+            if not args:
+                verify_embedded_bridge_glb(work)
     finally:
         app.close()
         app.join()

@@ -14,6 +14,7 @@ from zipfile import ZipFile
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 from fab_shelf import catalog, gallery
+from verify_012 import png_bytes, write_zip_package
 
 UI_SCRIPT = r"""
 async function waitFor(test, message) {
@@ -268,6 +269,51 @@ async function verifyRawAndKeyboard() {
   await waitFor(() => !details.open, "Attachment download-only did not queue");
   if(!(await rpc("verifyQueueResult")).attachment)throw Error("Attachment sent a mixed import/download action");
 }
+async function verifyPerImport() {
+  const fixture=await rpc("verifyRecipeAsset"), tile=card(fixture);
+  grid.append(tile);
+  const dialog=document.querySelector("#inspect");
+  const open=()=>tile.querySelector(".options").click();
+  const channel=name=>dialog.querySelector('.import-override [data-channel="'+name+'"]');
+  const mode=()=>dialog.querySelector(".recipe-controls select");
+  const member=name=>[...dialog.querySelectorAll("label.member")].find(el=>el.textContent===name)?.querySelector("input");
+  const extras=["Height","AO","Specular"];
+  try {
+    open();
+    if(extras.some(name=>channel(name).disabled||channel(name).checked)||!mode().disabled)
+      throw Error("Global defaults locked the per-import controls");
+    channel("Height").click();
+    if(mode().disabled||mode().value!=="bump")throw Error("First Height opt-in did not select bump");
+    mode().value="displacement";mode().dispatchEvent(new Event("change",{bubbles:true}));
+    const choice=dialog.querySelector('option[value="'+fixture.local[0].hash+'"]').parentNode;
+    choice.value=fixture.local[0].hash;choice.dispatchEvent(new Event("change"));
+    if(!channel("Height").checked||mode().value!=="displacement")throw Error("Changing package lost the per-import recipe");
+    dialog.querySelector(".asset-options").open=true;
+    await waitFor(()=>member("Stone_Specular.png")?.disabled,"Inactive channels should be disabled in the file list");
+    member("Stone_Roughness.png").click();
+    channel("AO").click();channel("Specular").click();
+    await waitFor(()=>member("Stone_Specular.png")?.checked&&member("Stone_AO.png")?.checked,"Manual file list did not update to the effective recipe");
+    if(member("Stone_Roughness.png").checked)throw Error("Refreshing the recipe discarded a manual file choice");
+    const send=[...dialog.querySelectorAll(".asset-options button")].find(b=>b.textContent===tr("按所选文件导入"));
+    await send.onclick();
+    await rpc("verifyRecipeSubmission");
+    const reset=dialog.querySelector(".import-override button");
+    reset.click();
+    if(extras.some(name=>channel(name).checked)||!mode().disabled)throw Error("Restore defaults did not restore this import");
+    channel("Height").click();
+    dialog.close();
+    open();
+    if(extras.some(name=>channel(name).checked))throw Error("A new import inherited transient changes");
+    dialog.close();
+    inspectAsset({...fixture,kind:"decal"},null);
+    channel("Height").click();
+    if(!channel("Alpha").checked||!channel("Alpha").disabled||mode().value!=="bump"||
+       [...mode().options].some(option=>option.value==="displacement"))throw Error("Decal controls diverged from Blender's effective recipe");
+  } finally {
+    if(dialog.open)dialog.close();
+    tile.remove();
+  }
+}
 async function verifyNarrow() {
   await rpc("verifyNarrow");
   await waitFor(() => innerWidth <= 740 && matchMedia("(max-width:880px)").matches,
@@ -395,7 +441,8 @@ async function runFixture() {
   await waitFor(() => document.querySelector("#toast").textContent === "Fixture imported mixed ZIP",
                 "Model card did not request import from the mixed ZIP cache");
   const toolbar = document.querySelector("#importSettings");
-  if (toolbar.classList.contains("primary") || toolbar.textContent.includes("+")) {
+  await verifyPerImport();
+  if (toolbar.classList.contains("primary") || toolbar.textContent!==tr("⚙ 默认导入设置")) {
     throw Error("Import settings must be neutral and unadorned at defaults");
   }
   toolbar.click();
@@ -449,7 +496,7 @@ async function runFixture() {
           selection: true, staleSearch: true, refreshedCursor:true, accountWait:true, coverLimit:true,
           autoFileWithSharedImportSettings:true, classification, narrowWidth, rapidPresets:true,
           noUnverifiedSpam:true, rawLock:true, cachedRawLock:true, attachmentDownloadOnly:true, queueManualConflict:true,
-          keyboard:true, changedCoverLimit:256};
+          perImportOverride:true, keyboard:true, changedCoverLimit:256};
 }
 async function roundTripLanguage() {
   const phase = sessionStorage.getItem("verify-phase");
@@ -539,6 +586,10 @@ def verify_feed_ui(root):
         cached.join()
 
     app = gallery.Gallery(cache, box, settings={"coverMiB": 128})
+    surface = write_zip_package(cache, "Override.zip",
+        {f"Stone_{role}.png": png_bytes() for role in ("BaseColor","Roughness","AO","Specular","Height")},
+        title="Fixture recipe", kind="material", fmt="texture-set")
+    app.record_local(surface)
     handle, fail_more, first_head = app.handle, True, True
     account = "fixture-account"
     reordered = False
@@ -594,13 +645,23 @@ def verify_feed_ui(root):
         if query["op"] == "verifyFeedUi":
             catalog.atomic_json(report, query)
             return True
+        if query["op"] == "verifyRecipeAsset":
+            return app.card(surface)
+        if query["op"] == "verifyRecipeSubmission":
+            request, = [entry for path in box.glob("*.json")
+                        if (entry := json.loads(path.read_text(encoding="utf8"))).get("hash") == surface["hash"]]
+            assert request["recipe"]["heightMode"] == "displacement"
+            assert {"Height","AO","Specular"} <= set(request["recipe"]["channels"])
+            assert set(request["files"]) == {f"Stone_{role}.png" for role in ("BaseColor","AO","Specular","Height")}
+            return True
         if query["op"] == "verifyPrepareJobs":
             for id_, state in (("fixture-failed", "失败"), ("fixture-progress", "下载中"), ("fixture-conflict", "待选择")):
                 job_rows[id_] = dict(id=id_, uid="fixture-switched", title=id_, state=state, done=4, total=16,
                                      active=state == "下载中", route="", speed=0, directory="")
             message = "Fixture transfer failure"
             job_rows["fixture-failed"].update(error=message, notice=message)
-            job_rows["fixture-conflict"].update(confirmations=[conflict_choice])
+            job_rows["fixture-conflict"].update(confirmations=[conflict_choice], recipe=dict(
+                channels=["Base Color","Height"], mapping=False, heightMode="bump", modelTier="high"))
             return True
         if query["op"] == "verifyUpdateJobs":
             job_rows["fixture-progress"]["done"] = 8
@@ -619,6 +680,7 @@ def verify_feed_ui(root):
             return dict(names=["Fixture.fbx", *candidates], files=["Fixture.fbx"], mode=0, modelCount=1)
         if query["op"] == "send" and query.get("hash") == conflict_hash:
             assert query["files"] == ["Fixture.fbx", "BaseColor_A.png"], query
+            assert query["recipe"] == job_rows["fixture-conflict"]["recipe"], query
             assert query["job"] == "fixture-conflict", query
             submitted += 1
             time.sleep(.2)

@@ -21,6 +21,14 @@ class Gallery : Form {
         object value;
         return fields.TryGetValue(key,out value)?value as string:null;
     }
+    string ChooseFolder(string initial, string caption, bool allowNew) {
+        using(var dialog=new FolderBrowserDialog{
+            Description=caption, ShowNewFolderButton=allowNew,
+            SelectedPath=Directory.Exists(initial)?initial:""
+        }){
+            return dialog.ShowDialog(this)==DialogResult.OK?dialog.SelectedPath:"";
+        }
+    }
     Gallery(string[] a){
         box=a[0];parent=Process.GetProcessById(int.Parse(a[1]));
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -92,6 +100,12 @@ class Gallery : Form {
                             Process.Start(new ProcessStartInfo("https://www.fab.com/listings/"+uid){UseShellExecute=true});
                         core.PostWebMessageAsJson(json.Serialize(new{id=msg["id"],result=""}));return;
                     }
+                    if(op=="chooseDownloadFolder"){
+                        var initial=Field(msg,"directory");
+                        var folder=ChooseFolder(Directory.Exists(initial)?initial:a[2],
+                            Field(msg,"caption") ?? "Choose the shared download folder",true);
+                        core.PostWebMessageAsJson(json.Serialize(new{id=msg["id"],result=folder}));return;
+                    }
                     if(op=="bridgeScan"){
                         msg.Remove("path");
                         object choose;
@@ -99,22 +113,24 @@ class Gallery : Form {
                             var initial=Field(msg,"directory");
                             if(!Directory.Exists(initial))
                                 initial=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"Megascans Library");
-                            using(var dialog=new FolderBrowserDialog{
-                                Description=Field(msg,"caption") ?? "Choose the Quixel Bridge library folder",
-                                ShowNewFolderButton=false,
-                                SelectedPath=Directory.Exists(initial)?initial:""
-                            }){
-                                if(dialog.ShowDialog(this)!=DialogResult.OK){
-                                    core.PostWebMessageAsJson(json.Serialize(new{id=msg["id"],result=""}));return;
-                                }
-                                msg["path"]=dialog.SelectedPath;
+                            var folder=ChooseFolder(initial,Field(msg,"caption") ?? "Choose the Quixel Bridge library folder",false);
+                            if(folder.Length==0){
+                                core.PostWebMessageAsJson(json.Serialize(new{id=msg["id"],result=""}));return;
                             }
+                            msg["path"]=folder;
                         }
                         text=json.Serialize(msg);
                     }
-                    if(op=="pick"){
-                        using(var dialog=new OpenFileDialog{Filter="资产文件|*.zip;*.fbx;*.glb;*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.exr;*.tga"}){
-                            if(dialog.ShowDialog(this)!=DialogResult.OK){core.PostWebMessageAsJson(json.Serialize(new{id=msg["id"],result=""}));return;}
+                    bool materialFile=op=="materialChoice" && Field(msg,"choice")=="localFile";
+                    if(op=="pick" || materialFile){
+                        msg.Remove("path");
+                        using(var dialog=new OpenFileDialog{
+                            Filter=materialFile?"贴图包或图片 / Texture package or image|*.zip;*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.exr;*.tga":
+                                "资产文件|*.zip;*.fbx;*.glb;*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.exr;*.tga"
+                        }){
+                            if(dialog.ShowDialog(this)!=DialogResult.OK){
+                                core.PostWebMessageAsJson(json.Serialize(new{id=msg["id"],result=materialFile?(object)false:""}));return;
+                            }
                             msg["path"]=dialog.FileName; text=json.Serialize(msg);
                         }
                     }

@@ -2,6 +2,7 @@ import AppKit
 import WebKit
 import Network
 import Darwin
+import UniformTypeIdentifiers
 
 // Both roles run in separate processes. Only the local gallery has a native message handler.
 final class Resources: NSObject, WKURLSchemeHandler {
@@ -18,7 +19,8 @@ final class Resources: NSObject, WKURLSchemeHandler {
             var file: URL
             let mime: String
             if url.host == "library", let content = ["index.html":"text/html","gallery.css":"text/css",
-                "gallery.js":"application/javascript","settings.js":"application/javascript","i18n.js":"application/javascript"][name] {
+                "gallery.js":"application/javascript","settings.js":"application/javascript","i18n.js":"application/javascript",
+                "bridge.js":"application/javascript","browser.js":"application/javascript"][name] {
                 file = gallery.appendingPathComponent(name)
                 mime = content
             } else if url.host == "covers", name.range(of: #"^[a-f0-9]{64}\.img$"#, options:.regularExpression) != nil {
@@ -123,19 +125,33 @@ final class Host: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigatio
             NSWorkspace.shared.open(URL(string:url)!);reply(["id":id,"result":""]);return
         }
         let chooseBridge=op=="bridgeScan" && (q["choose"] as? Bool)==true
+        let chooseDownload=op=="chooseDownloadFolder"
+        let materialFile=op=="materialChoice" && (q["choice"] as? String)=="localFile"
         if op=="bridgeScan"{q.removeValue(forKey:"path")}
-        if op=="pick" || chooseBridge{
+        if op=="pick" || materialFile || chooseBridge || chooseDownload{
+            q.removeValue(forKey:"path")
             let panel=NSOpenPanel()
-            if chooseBridge{
+            if chooseBridge || chooseDownload{
                 panel.canChooseFiles=false
                 panel.canChooseDirectories=true
-                panel.message=q["caption"] as? String ?? "Choose the Quixel Bridge library folder"
+                let caption=chooseDownload ? "Choose the shared download folder" : "Choose the Quixel Bridge library folder"
+                panel.message=q["caption"] as? String ?? caption
+                if chooseDownload{panel.canCreateDirectories=true}
                 let previous=q["directory"] as? String ?? ""
-                let initial=fm.fileExists(atPath:previous) ? URL(fileURLWithPath:previous,isDirectory:true) :
+                let fallback=chooseDownload ? URL(fileURLWithPath:args[5],isDirectory:true) :
                     fm.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Megascans Library",isDirectory:true)
+                var isDirectory:ObjCBool=false
+                let initial=fm.fileExists(atPath:previous,isDirectory:&isDirectory) && isDirectory.boolValue ?
+                    URL(fileURLWithPath:previous,isDirectory:true) : fallback
                 if fm.fileExists(atPath:initial.path){panel.directoryURL=initial}
+            } else if materialFile {
+                panel.allowedContentTypes=["zip","png","jpg","jpeg","tif","tiff","exr","tga"].compactMap{UTType(filenameExtension:$0)}
             }
-            guard panel.runModal() == .OK,let path=panel.url?.path else{reply(["id":id,"result":""]);return}
+            guard panel.runModal() == .OK,let path=panel.url?.path else{
+                if materialFile{reply(["id":id,"result":false])}else{reply(["id":id,"result":""])}
+                return
+            }
+            if chooseDownload{reply(["id":id,"result":path]);return}
             q["path"]=path
         }
         do{try JSONSerialization.data(withJSONObject:q).write(to:ipc.appendingPathComponent("ask-"+UUID().uuidString),options:.atomic)}

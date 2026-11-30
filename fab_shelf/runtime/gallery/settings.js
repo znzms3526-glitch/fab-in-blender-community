@@ -4,8 +4,8 @@ let prefState=null, prefTab="网络", measured=null, probeProxy="";
 let importForm=null;
 function importOptions(target,initial){
  const panel=el("div","bridge-import-options");
- const core=channelPicker(initial.channels,"核心 PBR 贴图",[],existingChannels);
- const extra=channelPicker(initial.channels,"扩展贴图通道",[],extraChannels);
+ const core=channelPicker(initial.channels,"核心 PBR 贴图",existingChannels);
+ const extra=channelPicker(initial.channels,"扩展贴图通道",extraChannels);
  const height=el("div","import-height-options"), mode=el("select"), modeLabel=el("label","field","高度贴图模式");
  for(const [key,label] of Object.entries({bump:"仅凹凸",displacement:"真置换"})){
    const option=el("option",null,label);option.value=key;mode.append(option);
@@ -48,7 +48,7 @@ function importOptions(target,initial){
 function applyImportPreferences(value){
  if(value)importPreferences=value;
  const count=importPreferences.channels.filter(channel=>extraChannels.includes(channel)).length;
- $("#importSettings").textContent=tr("⚙ 导入设置")+(count?" · +"+count:"");
+ $("#importSettings").textContent=tr("⚙ 默认导入设置")+(count?" · +"+count:"");
  for(const tile of tiles.values())tile.refreshActions?.();
 }
 $("#importSettings").onclick=async()=>{
@@ -99,8 +99,18 @@ function paintCacheSwitch(){
  const status=$("#libraryDirStatus"), pending=prefState.nextCache;
  status.hidden=!pending;
  status.textContent=pending?tr("待切换目录 · ")+pending+" · "+tr("现有任务完成后自动切换下载库"):"";
- $("#libraryDir").disabled=$("#prefReset").disabled=$("#prefSave").disabled=cacheSwitchPending();
+ $("#libraryDir").disabled=$("#chooseLibraryDir").disabled=$("#prefReset").disabled=$("#prefSave").disabled=cacheSwitchPending();
 }
+$("#chooseLibraryDir").onclick=async()=>{
+ const state=prefState, input=$("#libraryDir"), button=$("#chooseLibraryDir");
+ if(!state||cacheSwitchPending())return;
+ button.disabled=true;
+ try{
+   const folder=await rpc("chooseDownloadFolder",{directory:input.value.trim(),caption:tr("选择共享下载文件夹")});
+   if(folder&&state===prefState&&$("#preferences").open&&!cacheSwitchPending())input.value=folder;
+ }catch(e){$("#prefMsg").textContent=tr(e.message)}
+ finally{button.disabled=cacheSwitchPending()}
+};
 chrome.webview.addEventListener("message",({data})=>{
  if(data.cacheChange&&prefState&&$("#preferences").open){
    Object.assign(prefState,data.cacheChange);$("#libraryDir").value=prefState.cache;paintCacheSwitch();

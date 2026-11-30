@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Fab in Blender · Fab 资产库",
     "author": "Fab Shelf",
-    "version": (0, 15, 2),
+    "version": (0, 15, 3),
     "blender": (4, 1, 1),
     "location": "3D 视图 > N 面板 > Fab",
     "description": "在副屏浏览 Fab，下载资产并导入工程或 Blender 资产库",
@@ -247,10 +247,10 @@ class FAB_OT_choose_download_library(bpy.types.Operator):
     bl_idname = "fabshelf.choose_download_library"
     bl_label = "更改 Fab 下载库"
 
-    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+    directory: bpy.props.StringProperty(subtype="DIR_PATH", options={"SKIP_SAVE"})
 
     def invoke(self, context, event):
-        self.directory = prefs(context).cache
+        self.directory = str(download_directory(context))
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
@@ -263,23 +263,71 @@ class FAB_OT_choose_download_library(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def download_directory(context):
+    controller = _session.get("gallery")
+    switch = _session.get("cache_switch")
+    return Path(switch["source"] if switch else controller.cache if controller else prefs(context).cache)
+
+
+def project_import_directory():
+    custom = project_assets.configured_directory()
+    if custom:
+        return Path(custom)
+    return Path(bpy.data.filepath).parent / "Assets" / "Fab" if bpy.data.filepath else None
+
+
+def draw_folder_path(layout, context, directory):
+    # Blender truncates long labels, especially in the 3D View sidebar.
+    from unicodedata import east_asian_width
+
+    scale = max(1, context.preferences.system.ui_scale)
+    font_size = context.preferences.ui_styles[0].widget.points
+    columns = max(14, int((context.region.width / scale - 48) / (.7 * font_size)))
+    line, used = "", 0
+    for char in str(directory):
+        width = 2 if east_asian_width(char) in ("W", "F") else 1
+        if used + width > columns:
+            layout.label(text=line, translate=False)
+            line, used = "", 0
+        line += char
+        used += width
+    layout.label(text=line, translate=False)
+
+
+class FAB_OT_open_storage_folder(bpy.types.Operator):
+    bl_idname = "fabshelf.open_storage_folder"
+    bl_label = "打开素材目录 / Open Asset Folder"
+    project: bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def execute(self, context):
+        directory = project_import_directory() if self.project else download_directory(context)
+        if directory is None:
+            self.report({"WARNING"}, project_text("请先保存工程", "Save the project first"))
+            return {"CANCELLED"}
+        try:
+            storage.fs_path(directory).mkdir(parents=True, exist_ok=True)
+            return bpy.ops.wm.path_open(filepath=str(directory))
+        except (OSError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
 def draw_download_library(layout, context):
     controller = _session.get("gallery")
     switch = _session.get("cache_switch")
-    current = switch["source"] if switch else controller.cache if controller else prefs(context).cache
     change = controller.cache_change if controller else None
     pending = switch["target"] if switch else change[0] if change else None
     box = layout.box()
-    box.label(text=project_text("Fab 下载库", "Fab download library"))
-    box.label(text=str(current))
+    box.label(text=project_text("下载包位置 · 所有工程共用", "Download folder · All projects"))
+    draw_folder_path(box, context, download_directory(context))
     if pending:
         box.label(text=project_text("待切换目录 · ", "Pending folder · ") + str(pending))
         box.label(text=project_text("现有任务完成后自动切换下载库", "Switches after current tasks finish"))
     actions = box.row(align=True)
-    actions.operator("wm.path_open", text=project_text("打开目录", "Open folder"), icon="FILE_FOLDER").filepath = str(current)
     change_action = actions.row(align=True)
     change_action.enabled = not bool(pending)
-    change_action.operator("fabshelf.choose_download_library", text=project_text("更改目录", "Change folder"))
+    change_action.operator("fabshelf.choose_download_library", text=project_text("选择文件夹", "Choose folder"), icon="FILEBROWSER")
+    actions.operator("fabshelf.open_storage_folder", text=project_text("打开", "Open"), icon="FILE_FOLDER")
 
 
 @persistent
@@ -829,7 +877,7 @@ class FAB_OT_project_directory(bpy.types.Operator):
     bl_idname="fabshelf.project_directory"
     bl_label="设置工程素材目录 / Set Project Asset Folder"
     bl_options={"UNDO"}
-    directory:bpy.props.StringProperty(subtype="DIR_PATH")
+    directory:bpy.props.StringProperty(subtype="DIR_PATH", options={"SKIP_SAVE"})
     follow_project:bpy.props.BoolProperty(options={"HIDDEN","SKIP_SAVE"})
 
     def invoke(self,context,event):
@@ -965,29 +1013,28 @@ class FAB_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         col = self.layout.column()
-        draw_download_library(col, context)
         col.operator("fabshelf.open", icon="WINDOW")
-        project_directory=project_assets.configured_directory()
-        project_folder=Path(project_directory) if project_directory else (
-            Path(bpy.data.filepath).parent/"Assets"/"Fab" if bpy.data.filepath else None
-        )
+        draw_download_library(col, context)
+        custom = bool(project_assets.configured_directory())
+        project_folder = project_import_directory()
         project=col.box()
-        project.label(text=project_text("当前工程素材目录","Project asset folder"))
-        project.label(text=project_text("指定目录 · 外部素材","Custom folder · External assets") if project_directory
-                      else project_text("随工程","Alongside project"))
+        project.label(text=project_text("导入素材位置 · 当前工程", "Import folder · This project"))
+        modes = project.row(align=True)
+        modes.operator("fabshelf.project_directory", text=project_text("随工程", "Alongside project"),
+                       depress=not custom).follow_project = True
+        modes.operator("fabshelf.project_directory", text=project_text("自定义文件夹", "Custom folder"),
+                       depress=custom, icon="FILEBROWSER").follow_project = False
         if project_folder:
-            project.label(text=str(project_folder))
+            draw_folder_path(project, context, project_folder)
+            if not bpy.data.filepath:
+                project.label(text=project_text("保存工程后导入此目录", "Save the project to import here"))
+            project.operator("fabshelf.open_storage_folder", text=project_text("打开工程素材目录", "Open import folder"),
+                             icon="FILE_FOLDER").project = True
         else:
             project.label(text=project_text("保存工程后使用 Assets/Fab","Save the project to use Assets/Fab"))
-        row=project.row(align=True)
-        row.operator("fabshelf.project_directory",text=project_text("选择目录","Choose folder"),icon="FILEBROWSER")
-        if project_directory:
-            row.operator("fabshelf.project_directory",text=project_text("随工程","Alongside project")).follow_project=True
-        if project_folder:
-            row.operator("wm.path_open",text="",icon="FILE_FOLDER").filepath=str(project_folder)
         if directory:=_session.get("import_directory"):
-            project.operator("wm.path_open",text=project_text("打开最近导入目录","Open last import folder"),
-                             icon="FILE_FOLDER").filepath=str(directory)
+            col.operator("wm.path_open",text=project_text("打开上次导入的文件夹","Open last imported asset folder"),
+                         icon="FILE_FOLDER").filepath=str(directory)
         if _session.get("runtime_error"):
             col.operator("wm.url_open",text="微软 WebView2 离线安装包").url="https://developer.microsoft.com/microsoft-edge/webview2/#download"
         col.operator("fabshelf.repair_textures",icon="IMAGE_DATA")
@@ -1020,7 +1067,7 @@ class FAB_PT_panel(bpy.types.Panel):
             col.operator("fabshelf.receive", text="向当前目标导入")
 
 
-classes = (FAB_Preferences,FAB_OT_choose_download_library,FAB_OT_import,FAB_OT_open,FAB_OT_locate,FAB_OT_upgrade,
+classes = (FAB_Preferences,FAB_OT_choose_download_library,FAB_OT_open_storage_folder,FAB_OT_import,FAB_OT_open,FAB_OT_locate,FAB_OT_upgrade,
            FAB_RepairPackage,FAB_OT_project_directory,FAB_OT_relocate_textures,FAB_OT_repair,FAB_PT_panel)
 
 

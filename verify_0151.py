@@ -339,7 +339,7 @@ class Test0151Acceptance(unittest.TestCase):
         mat_after = bpy.data.materials.get("MatID_1") or next(m for m in bpy.data.materials if m.use_nodes)
         self.assertTrue(any(n.image and "Asset_2K_BaseColor.png" in n.image.filepath for n in scene.material_image_nodes(mat_after.node_tree)))
 
-        # 2) M1911-style broken 6-slot FBX sanitized with fallback, no pink
+        # Broken image branches are detached. Six genuinely solid-colour slots retain their authored values.
         m1911_fbx = _make_fbx(
             self.tmp / "m1911" / "M1911.fbx",
             [f"M1911_{s}" for s in ("Slide", "Frame", "Grip", "Barrel", "Mag", "Sight")],
@@ -370,7 +370,7 @@ class Test0151Acceptance(unittest.TestCase):
             outcomes=fbx_out,
         )
         self.assertTrue(imported)
-        self.assertEqual(sum(1 for v in fbx_out.values() if v.get("policy") == "fallback"), 6)
+        self.assertEqual(sum(1 for v in fbx_out.values() if v.get("policy") == "preserve"), 6)
         first_mat = imported[0].data.materials[0]
         first_mat["fab_recipe"] = json.dumps({"materialPolicy": "fallback"})
         self.assertEqual(project_assets.material_recipe_summary(first_mat), ("无贴图回退", "No-texture fallback"))

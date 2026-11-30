@@ -144,6 +144,88 @@ def _normal_input(tree, color, path):
     return combine.outputs[0]
 
 
+def _ao_mix(tree, shader, base, ao):
+    mix = tree.nodes.new("ShaderNodeMix")
+    mix.data_type, mix.blend_type, mix.clamp_result = "RGBA", "MULTIPLY", True
+    mix.label, mix.location = "AO × Base Color", (-260, 310)
+    sockets = {sock.identifier: sock for sock in mix.inputs}
+    sockets["Factor_Float"].default_value = 1
+    sockets["A_Color"].default_value = shader.inputs["Base Color"].default_value
+    if base is not None:
+        tree.links.new(base, sockets["A_Color"])
+    tree.links.new(ao, sockets["B_Color"])
+    return next(sock for sock in mix.outputs if sock.identifier == "Result_Color")
+
+
+def _add_height(mat, output, normal, height, mode):
+    tree = mat.node_tree
+    if mode == "displacement":
+        node = tree.nodes.new("ShaderNodeDisplacement")
+        node.location = (-40, -410)
+        node.inputs["Midlevel"].default_value = 0.5
+        node.inputs["Scale"].default_value = 0.02
+        tree.links.new(height, node.inputs["Height"])
+        tree.links.new(node.outputs["Displacement"], output.inputs["Displacement"])
+        target = mat if hasattr(mat, "displacement_method") else mat.cycles
+        target.displacement_method = "BOTH"
+        return normal
+    node = tree.nodes.new("ShaderNodeBump")
+    node.location = (-40, -410)
+    node.inputs["Distance"].default_value = 0.02
+    tree.links.new(height, node.inputs["Height"])
+    if normal is not None:
+        tree.links.new(normal, node.inputs["Normal"])
+    return node.outputs["Normal"]
+
+
+def _repair_authored_channels(mat, images, recipe):
+    """Keep the author's links and UVs while restoring missing image nodes on a known shader input."""
+    tree = mat.node_tree
+    output = _active_output_node(tree)
+    surface = output.inputs["Surface"]
+    if not surface.is_linked or surface.links[0].from_node.type != "BSDF_PRINCIPLED":
+        return False
+    shader = surface.links[0].from_node
+    maps, _, height_mode = _material_maps(images, recipe, False)
+    changed = False
+    for key in ("Base Color", "Normal", "Metallic", "Roughness", "Alpha", "Specular"):
+        socket = shader.inputs.get("Specular IOR Level" if key == "Specular" else key)
+        if key not in maps or socket is None or not socket.is_linked:
+            continue
+        nodes = _reachable_upstream_nodes(tree, [socket.links[0].from_node])
+        broken = [n for owner,n in nodes if owner == tree and n.type == "TEX_IMAGE" and not _is_usable_image(n.image)]
+        if len(broken) == 1:
+            broken[0].image = _texture_image(maps[key], key)
+            changed = True
+    def texture(key):
+        node = tree.nodes.new("ShaderNodeTexImage")
+        node.image = _texture_image(maps[key], key)
+        node.label = key
+        node.location = (shader.location.x - 600, shader.location.y - len(tree.nodes) * 25)
+        return node.outputs["Color"]
+    def source(socket):
+        return socket.links[0].from_socket if socket.is_linked else None
+    def uses(socket, roles):
+        return socket.is_linked and any(n.type == "TEX_IMAGE" and n.image and role(Path(n.image.filepath)) in roles
+            for _,n in _reachable_upstream_nodes(tree,[socket.links[0].from_node]))
+    base = shader.inputs["Base Color"]
+    if "AO" in maps and not uses(base, {"AO","ORM"}):
+        tree.links.new(_ao_mix(tree, shader, source(base), texture("AO")), base)
+        changed = True
+    spec = shader.inputs.get("Specular IOR Level")
+    if "Specular" in maps and spec is not None and not spec.is_linked:
+        tree.links.new(texture("Specular"), spec)
+        changed = True
+    normal = shader.inputs["Normal"]
+    height = next((key for key in _HEIGHT if key in maps), None)
+    if height and not output.inputs["Displacement"].is_linked and not uses(normal, set(_HEIGHT)):
+        updated = _add_height(mat, output, source(normal), texture(height), height_mode)
+        if height_mode == "bump":
+            tree.links.new(updated, normal)
+        changed = True
+    return changed
+
+
 def build_material(name, images, decal, *, prefer_first=False, recipe=None):
     maps, channels, height_mode = _material_maps(images, recipe, prefer_first)
     if not maps:
@@ -192,16 +274,7 @@ def build_material(name, images, decal, *, prefer_first=False, recipe=None):
 
     base = colors.get("Base Color")
     if "AO" in colors:
-        mix = tree.nodes.new("ShaderNodeMix")
-        mix.data_type, mix.blend_type, mix.clamp_result = "RGBA", "MULTIPLY", True
-        mix.label, mix.location = "AO × Base Color", (-260, 310)
-        sockets = {sock.identifier: sock for sock in mix.inputs}
-        sockets["Factor_Float"].default_value = 1
-        sockets["A_Color"].default_value = shader.inputs["Base Color"].default_value
-        if base is not None:
-            wire(base, sockets["A_Color"])
-        wire(colors["AO"], sockets["B_Color"])
-        base = next(sock for sock in mix.outputs if sock.identifier == "Result_Color")
+        base = _ao_mix(tree, shader, base, colors["AO"])
     if base is not None:
         wire(base, shader.inputs["Base Color"])
 
@@ -220,23 +293,8 @@ def build_material(name, images, decal, *, prefer_first=False, recipe=None):
         wire(_normal_input(tree, colors["Normal"], maps["Normal"]), node.inputs["Color"])
         normal = node.outputs["Normal"]
     height = next((key for key in _HEIGHT if key in colors), None)
-    if height and height_mode == "displacement" and not decal:
-        node = tree.nodes.new("ShaderNodeDisplacement")
-        node.location = (-40, -410)
-        node.inputs["Midlevel"].default_value = 0.5
-        node.inputs["Scale"].default_value = 0.02
-        wire(colors[height], node.inputs["Height"])
-        wire(node.outputs["Displacement"], material_output.inputs["Displacement"])
-        target = mat if hasattr(mat, "displacement_method") else mat.cycles
-        target.displacement_method = "BOTH"
-    elif height:
-        node = tree.nodes.new("ShaderNodeBump")
-        node.location = (-40, -410)
-        node.inputs["Distance"].default_value = 0.02
-        wire(colors[height], node.inputs["Height"])
-        if normal is not None:
-            wire(normal, node.inputs["Normal"])
-        normal = node.outputs["Normal"]
+    if height:
+        normal = _add_height(mat, material_output, normal, colors[height], "bump" if decal else height_mode)
     if normal is not None:
         wire(normal, shader.inputs["Normal"])
     return mat
@@ -367,7 +425,7 @@ def _reachable_upstream_nodes(tree, start_nodes, seen_nodes=None, seen_trees=Non
     return result
 
 
-def _relink_original_images(meshes, images, prev_materials, prev_images):
+def _relink_original_images(meshes, images, prev_materials, prev_images, *, preserve_packed=False):
     staged = {storage.resolved_path(path): path for path in images}
     private = {}
     for obj in meshes:
@@ -383,6 +441,8 @@ def _relink_original_images(meshes, images, prev_materials, prev_images):
     matches = {}
     origins = {}
     for img in bound_images:
+        if preserve_packed and img.packed_file and _is_usable_image(img):
+            continue
         current = None
         if img.filepath:
             try:
@@ -518,12 +578,6 @@ def _sanitize_broken_images(mat, *, seen_trees=None):
     return changed
 
 
-def _slot_tokens(name):
-    cleaned = re.sub(r"\.\d+$", "", (name or "").casefold())
-    tokens = [t for t in re.findall(r"[a-z0-9]+", cleaned) if t not in {"mi", "m", "mat", "material", "t"}]
-    return tuple(tokens)
-
-
 def _match_texture_set_for_slot(mat, slot_name, sets_map, single_surface):
     if not sets_map:
         return None
@@ -546,30 +600,14 @@ def _match_texture_set_for_slot(mat, slot_name, sets_map, single_surface):
                 candidates=[str(p) for sk in ref_matches for p in sets_map[sk]],
             )
     # 2. Unique matching slot name -> set_key tokens.
-    slot_toks = _slot_tokens(slot_name)
-    if slot_toks:
-        slot_set = set(slot_toks)
-        exact = [sk for sk in sets_map if sk[1] == tuple(slot_toks)]
-        if len(exact) == 1:
-            return sets_map[exact[0]]
-        if len(exact) > 1:
-            raise catalog.AmbiguousTextureSelection(
-                "同一材质槽匹配到多个贴图套，请在详情中手动选择：" + slot_name,
-                slot=slot_name,
-                candidates=[str(p) for sk in exact for p in sets_map[sk]],
-            )
-        partial = [
-            sk for sk in sets_map
-            if sk[1] and (slot_set <= set(sk[1]) or set(sk[1]) <= slot_set or any(t in sk[0] for t in slot_set))
-        ]
-        if len(partial) == 1:
-            return sets_map[partial[0]]
-        if len(partial) > 1:
-            raise catalog.AmbiguousTextureSelection(
-                "同一材质槽匹配到多个贴图套，请在详情中手动选择：" + slot_name,
-                slot=slot_name,
-                candidates=[str(p) for sk in partial for p in sets_map[sk]],
-            )
+    matches = catalog.texture_sets_for_slot(slot_name, sets_map)
+    if len(matches) == 1:
+        return sets_map[matches[0]]
+    if len(matches) > 1:
+        raise catalog.AmbiguousTextureSelection(
+            "同一材质槽匹配到多个贴图套，请在详情中手动选择：" + slot_name,
+            slot=slot_name, candidates=[str(p) for key in matches for p in sets_map[key]],
+        )
     if len(sets_map) == 1 and single_surface:
         return next(iter(sets_map.values()))
     return None
@@ -596,7 +634,8 @@ def _import_texture_set_key(path, root=None):
     return info["set_key"]
 
 
-def import_files(context, paths, mode, name, *, texture_size=None, recipe=None, original_images=(), outcomes=None):
+def import_files(context, paths, mode, name, *, texture_size=None, recipe=None, original_images=(), outcomes=None,
+                 slot_paths=None, companion=False, primary_images=None):
     images = [p for p in paths if p.suffix.lower() not in MODELS]
     if mode == 1:
         mat = build_material(name, images, False, recipe=recipe)
@@ -648,7 +687,7 @@ def import_files(context, paths, mode, name, *, texture_size=None, recipe=None, 
         raise ValueError("模型中没有可导入物体")
     meshes = [o for o in objs if o.type == "MESH"]
     try:
-        if model.suffix.lower() == ".glb":
+        if model.suffix.lower() == ".glb" and not companion:
             if recipe is None and images:
                 _relink_original_images(meshes, images, prev_materials, prev_images)
             glb_mats = [slot.material for obj in meshes for slot in obj.material_slots if slot.material]
@@ -664,7 +703,8 @@ def import_files(context, paths, mode, name, *, texture_size=None, recipe=None, 
 
         relinked_mats = set()
         if images or original_images:
-            relinked_mats = _relink_original_images(meshes, (*images, *original_images), prev_materials, prev_images)
+            relinked_mats = _relink_original_images(meshes, (*images, *original_images), prev_materials, prev_images,
+                                                   preserve_packed=primary_images is not None)
 
         non_zip = [
             Path(p) for p in paths
@@ -680,6 +720,9 @@ def import_files(context, paths, mode, name, *, texture_size=None, recipe=None, 
         sets_map = {}
         for img_path in images:
             sets_map.setdefault(_import_texture_set_key(img_path, common_root), []).append(img_path)
+        primary_sets = {}
+        for img_path in primary_images or ():
+            primary_sets.setdefault(_import_texture_set_key(img_path, common_root), []).append(img_path)
 
         original_materials = {slot.material for obj in meshes for slot in obj.material_slots if slot.material}
         single_surface = len(original_materials) <= 1 and all(len(obj.material_slots) <= 1 for obj in meshes)
@@ -726,12 +769,22 @@ def import_files(context, paths, mode, name, *, texture_size=None, recipe=None, 
                 if mat in processed_mats:
                     continue
                 processed_mats.add(mat)
+                slot_files = (slot_paths or {}).get(mat.name)
+                if slot_files is None:
+                    slot_files = (slot_paths or {}).get(re.sub(r"\.\d+$", "", mat.name))
                 if _is_authored_material(mat):
+                    if slot_files and _repair_authored_channels(mat, slot_files, recipe):
+                        relinked_mats.add(mat)
                     _sanitize_broken_images(mat)
                     if outcomes is not None:
                         outcomes[mat] = {"policy": "relinked" if mat in relinked_mats else "preserve"}
                     continue
-                set_images = _match_texture_set_for_slot(mat, mat.name or obj.name, sets_map, single_surface)
+                if slot_files is None:
+                    set_images = _match_texture_set_for_slot(mat, mat.name or obj.name, sets_map, single_surface)
+                else:
+                    primary = _match_texture_set_for_slot(mat, mat.name or obj.name, primary_sets, single_surface) or []
+                    roles = {role(path) for path in primary}
+                    set_images = [*primary, *(path for path in slot_files if role(path) not in roles)]
                 can_build = bool(set_images) and (recipe is None or bool(_material_maps(set_images, recipe, False)[0]))
                 if can_build:
                     new_mat = build_material(
@@ -748,9 +801,9 @@ def import_files(context, paths, mode, name, *, texture_size=None, recipe=None, 
                             "mapping": bool(recipe and recipe.get("mapping")),
                         }
                 else:
-                    _sanitize_broken_images(mat)
+                    repaired = _sanitize_broken_images(mat)
                     if outcomes is not None:
-                        outcomes[mat] = {"policy": "fallback"}
+                        outcomes[mat] = {"policy": "fallback" if repaired else "preserve"}
 
         # Propagate any remaining slots that still point to replaced placeholder materials.
         if replaced:

@@ -23,7 +23,7 @@
   <button id="transfer" title="下载队列"><strong>下载队列</strong><span hidden></span><progress hidden max="100"></progress></button>
   <div id="saveHint" hidden role="status"></div>
 </header>
-<div id="tools"><span id="kindText">全部资产</span><div><button id="clearQueue" hidden>清空已结束</button><button id="multi">多选</button><button id="prepare" hidden>批量下载</button><button id="add" hidden>添加本地文件</button><button id="bridgeImport" hidden>导入 Bridge 资产</button><button id="importSettings">⚙ 导入设置</button><label>缩略图 <input type="range" id="zoom" min="150" max="370" step="10" value="230"></label></div></div>
+<div id="tools"><span id="kindText">全部资产</span><div><button id="clearQueue" hidden>清空已结束</button><button id="multi">多选</button><button id="prepare" hidden>批量下载</button><button id="add" hidden>添加本地文件</button><button id="bridgeImport" hidden>导入 Bridge 资产</button><button id="importSettings">⚙ 默认导入设置</button><label>缩略图 <input type="range" id="zoom" min="150" max="370" step="10" value="230"></label></div></div>
 <nav id="localSources" role="group" aria-label="素材来源" hidden>
   <button data-source="all" aria-pressed="true">全部</button>
   <button data-source="fab" aria-pressed="false">Fab 下载</button>
@@ -97,7 +97,9 @@
 <label>HTTP 或 SOCKS5 代理<input id="proxy" placeholder="http://127.0.0.1:7890 / socks5://127.0.0.1:1080"></label><small id="detected"></small>
 <p id="effective"></p><small>更换接口线路后可能需要重新登录 Epic。活动下载会沿原线路完成。</small><div class="controls"><button id="probe">测试可用线路</button><button id="recommend" hidden>采用推荐</button></div><div id="measure"></div></section>
 <section data-tab="入库" hidden><label>默认范围<select id="prefRange"><option value="quixel" selected>Quixel Megascans</option><option value="all">全部免费资产</option></select></label><label>默认许可<select id="prefTier"><option value="personal">个人</option><option value="professional">专业</option></select></label><label><input type="checkbox" id="background">关闭资产库窗口后继续入库</label></section>
-<section data-tab="存储" hidden><label>Fab 下载库<input id="libraryDir"></label><small>目录切换后，已有文件和暂停任务保留在原库。</small><p id="libraryDirStatus" role="status" hidden></p>
+<section data-tab="存储" hidden><label for="libraryDir">下载包位置 · 所有工程共用</label>
+<div class="download-folder"><input id="libraryDir" aria-describedby="libraryDirHint"><button id="chooseLibraryDir" type="button">选择文件夹</button></div>
+<small id="libraryDirHint">保存设置后使用新目录，已有文件和暂停任务保留在原库。</small><p id="libraryDirStatus" role="status" hidden></p>
 <label>浏览封面缓存上限<select id="coverMiB"><option>128</option><option>256</option><option>512</option><option>1024</option><option>2048</option></select> MiB</label>
 <p id="usage"></p><button id="clearPreview">清理浏览封面</button></section>
 <section data-tab="诊断" hidden><pre id="diag"></pre><button id="copyDiag">复制脱敏诊断</button></section>

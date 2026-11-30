@@ -180,7 +180,8 @@ def exercise(app):
 
         denied=choose("Rock",dict(target,mode="locked",localHash="a"*64))
         assert denied["state"]=="missing"
-        assert "AO" not in app.effective_recipe(dict(recipe={"channels":["AO"]}),"3d-model")["channels"]
+        assert app.effective_recipe(dict(recipe={"channels":["AO"]}),"3d-model")["channels"] == ["AO"]
+        assert "AO" not in app.effective_recipe({},"3d-model")["channels"]
 
     asset("Pack")
     raw=register(app,"Pack","Pack.zip","fbx",
@@ -205,13 +206,18 @@ def exercise(app):
     def transfer_probe(job):
         file=job["file"]
         downloads.append(file["uid"])
+        if file["uid"] == "opaque-first":
+            app.settings = {**app.settings, "import": network.validate({"import": {"channels": ["AO"]}})["import"]}
         lod={"opaque-first":3,"opaque-second":0}[file["uid"]]
         return register(app,"OpaqueProbe",file["name"],"fbx",{
-            f"OpaqueProbe_LOD{lod}.fbx":b"fixture mesh","OpaqueProbe_BaseColor.png":png_header(4096)},
+            f"OpaqueProbe_LOD{lod}.fbx":b"fixture mesh","OpaqueProbe_BaseColor.png":png_header(4096),
+            "OpaqueProbe_Height.png":png_header(4096)},
             file_id=file["uid"])
 
     with patch.object(app,"api",verify_frozen_catalog),patch.object(app,"download_job",transfer_probe):
-        offered=choose("OpaqueProbe",preset,**{"import":True})
+        submitted_recipe = network.import_recipe(app.settings, "3d-model", dict(
+            channels=["Base Color","Height"], heightMode="displacement", mapping=False))
+        offered=choose("OpaqueProbe",preset,recipe=submitted_recipe,**{"import":True})
         assert offered["file"]=="opaque-first"
         deadline=time.monotonic()+8
         while not list(app.box.glob("*.json")):
@@ -220,6 +226,8 @@ def exercise(app):
         request_path,=app.box.glob("*.json")
         request=json.loads(request_path.read_text(encoding="utf8"))
         assert request["source"]["modelMember"]=="OpaqueProbe_LOD0.fbx"
+        assert request["recipe"] == submitted_recipe and "OpaqueProbe_Height.png" in request["files"]
+        assert app.settings["import"]["channels"] == ["AO"]
         assert request["queueIntent"]["job"]=="opaque-second"
         assert checks==["OpaqueProbe"] and downloads==["opaque-first","opaque-second"]
         assert app.jobs["opaque-first"]["state"]=="完成" and "opaque-third" not in app.jobs

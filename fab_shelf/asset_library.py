@@ -189,6 +189,7 @@ def build(cache, request, output):
     selected = [staged[member] for member in request["files"]]
     att_paths = []
     att_records = {}
+    slot_paths = {}
     for att in request.get("attachments", ()):
         att_files = att.get("files") or []
         if not att_files:
@@ -197,6 +198,9 @@ def build(cache, request, output):
         att_req = dict(hash=att["hash"], name=att.get("name", ""), files=att_files, mode=1,
                        source=att.get("source") or {})
         att_staged = storage.stage(cache, output.parent / "files", att_req, project_layout=False, checks=att_checks)
+        by_member = dict(zip(att_files, att_staged))
+        for slot, names in att.get("slotFiles", {}).items():
+            slot_paths.setdefault(slot, []).extend(by_member[name] for name in names)
         for member, p in zip(att_files, att_staged):
             att_paths.append(p)
             att_records[storage.resolved_path(p)] = (
@@ -219,7 +223,8 @@ def build(cache, request, output):
             objects = scene.import_files(
                 bpy.context, [*selected, *att_paths], 0, title,
                 recipe=recipe, original_images=tuple(staged[member] for member in originals),
-                outcomes=outcomes,
+                outcomes=outcomes, companion=bool(att_paths or request.get("bridgeTextureVariant")), slot_paths=slot_paths,
+                primary_images=[p for p in selected if p.suffix.lower() in storage.IMAGES] if att_paths else None,
             )
             if (not any(obj.type == "MESH" for obj in objects)
                     or any(obj.type not in {"MESH", "EMPTY"} or obj.animation_data for obj in objects)

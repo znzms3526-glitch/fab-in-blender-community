@@ -50,8 +50,9 @@ def verify_graph(paths):
     assert not shader.inputs["Specular IOR Level"].is_linked
 
     extra = [*network.DEFAULT_CHANNELS, "AO", "Specular", "Height"]
-    attempted = network.import_recipe(settings, "3d-model", dict(channels=extra, heightMode="bump"))
-    assert attempted == defaults
+    customized = network.import_recipe(settings, "3d-model", dict(channels=extra))
+    assert customized["channels"] == extra and customized["heightMode"] == "bump"
+    assert network.import_recipe(settings, "3d-model") == defaults
     migrated = network.validate({"import": {
         "modelChannels": [*network.DEFAULT_CHANNELS, "AO", "Specular"],
         "materialChannels": [*network.DEFAULT_CHANNELS, "AO"],
@@ -59,7 +60,8 @@ def verify_graph(paths):
     assert migrated == dict(channels=[*network.DEFAULT_CHANNELS, "AO"],
                             mapping=False, modelTier="medium", heightMode="off")
     opted = network.validate({"import": {"channels": extra, "heightMode": "bump"}})
-    customized = network.import_recipe(opted, "3d-model")
+    assert network.import_recipe(opted, "3d-model") == customized
+    assert network.import_recipe(opted, "3d-model", {"channels": list(network.DEFAULT_CHANNELS)}) == defaults
     assert network.frozen_import_recipe("3d-model", customized) == customized
     mat = scene.build_material("Custom", paths, False, recipe=customized)
     shader, = material_nodes(mat, "BSDF_PRINCIPLED")
@@ -79,7 +81,7 @@ def verify_graph(paths):
     assert any(n.label == "Invert Green" for n in material_nodes(mat, "MATH"))
 
     no_ao = [p for p in paths if scene.role(p) != "AO"]
-    disp_recipe = dict(customized, heightMode="displacement", mapping=False)
+    disp_recipe = network.import_recipe(settings, "3d-model", dict(customized, heightMode="displacement", mapping=False))
     mat = scene.build_material("Displacement", no_ao, False, recipe=disp_recipe)
     output, = material_nodes(mat, "OUTPUT_MATERIAL")
     disp, = material_nodes(mat, "DISPLACEMENT")
@@ -87,10 +89,11 @@ def verify_graph(paths):
     assert origin(next(s for s in mix.inputs if s.identifier == "B_Color")).name == "Red"
     assert origin(output.inputs["Displacement"]).node == disp
     assert round(disp.inputs["Scale"].default_value, 4) == .02
-    assert mat.displacement_method == "BOTH"
+    assert (mat if hasattr(mat, "displacement_method") else mat.cycles).displacement_method == "BOTH"
     assert not material_nodes(mat, "BUMP") and not material_nodes(mat, "MAPPING")
 
-    decal_recipe = network.import_recipe(opted, "decal", disp_recipe)
+    decal_recipe = network.import_recipe(settings, "decal", dict(disp_recipe, channels=["Height", "Base Color"]))
+    assert "Alpha" in decal_recipe["channels"]
     assert decal_recipe["heightMode"] == "bump"
     mat = scene.build_material("Decal", paths, True, recipe=decal_recipe)
     shader, = material_nodes(mat, "BSDF_PRINCIPLED")
@@ -214,6 +217,12 @@ def verify_manual_staging(root, paths):
         assert [path.name for path in staged if path.is_file()] == names[:1]
         assert not any((staged[0].parent / name).exists() for name in names[1:])
 
+        overrides = dict(recipe, channels=["Base Color", "AO", "Specular", "Height"], heightMode="displacement")
+        req_with_height = app.local_import(record, 2, dict(files=names, mode=1, textureK=2, recipe=overrides))
+        staged_once = project_assets.stage_request(cache, root/"override-project", req_with_height)
+        assert [path.name for path in staged_once] == names
+        assert network.import_recipe(app.settings, "material") == recipe
+
         bpy.ops.object.select_all(action="DESELECT")
         bpy.ops.mesh.primitive_cube_add()
         obj = bpy.context.active_object
@@ -261,9 +270,9 @@ def verify_native_recipes(root, paths):
     record = write_zip_package(cache, "Surface.zip", {p.name: p.read_bytes() for p in (paths[0], paths[-1])},
                                title="Native recipe", kind="material", fmt="texture-set")
     base = dict(hash=record["hash"], name=record["name"], files=members, mode=1, source=record)
-    prefs = network.validate({"import": {"heightMode": "bump", "channels": ["Base Color", "Height"]}})
-    bump = network.import_recipe(prefs, "material")
-    disp = network.import_recipe(prefs, "material", dict(heightMode="displacement", mapping=False))
+    prefs = network.validate({})
+    bump = network.import_recipe(prefs, "material", dict(channels=["Base Color", "Height"]))
+    disp = network.import_recipe(prefs, "material", dict(bump, heightMode="displacement", mapping=False))
     builder = asset_library.Builder(cache, Event())
     bump_file, built_bump = builder.publish(dict(base, recipe=bump))
     disp_file, built_disp = builder.publish(dict(base, recipe=disp))
@@ -274,7 +283,7 @@ def verify_native_recipes(root, paths):
         mat, = [m for m in dst.materials if m and m.asset_data]
         stored = json.loads(mat["fab_recipe"])
         assert stored["mapping"] == recipe["mapping"] and stored["heightMode"] == recipe["heightMode"]
-        assert mat.displacement_method == ("BOTH" if recipe["heightMode"] == "displacement" else "BUMP")
+        assert (mat if hasattr(mat, "displacement_method") else mat.cycles).displacement_method == ("BOTH" if recipe["heightMode"] == "displacement" else "BUMP")
         assert {n.image["fab_member"] for n in material_nodes(mat, "TEX_IMAGE")} == set(members)
         assert all(n.image.packed_file for n in material_nodes(mat, "TEX_IMAGE"))
     model = root/"Authored.glb"
@@ -352,9 +361,10 @@ def verify_render(root):
         return min(rows), max(rows)
 
     for target in (("CYCLES", engine) if bpy.app.version >= (4, 2, 0) else ("CYCLES",)):
-        material.displacement_method = "BUMP"
+        displacement_settings = material if hasattr(material, "displacement_method") else material.cycles
+        displacement_settings.displacement_method = "BUMP"
         control = silhouette(alpha_frame(target, f"{target}-control"))
-        material.displacement_method = "BOTH"
+        displacement_settings.displacement_method = "BOTH"
         shifted = silhouette(alpha_frame(target, f"{target}-both"))
         assert min(abs(before - after) for before, after in zip(control, shifted)) >= 2, (control, shifted)
         print("FAB_015_RENDERED_GEOMETRY_DISPLACEMENT_PASS", bpy.app.version_string, target, control, shifted, flush=True)

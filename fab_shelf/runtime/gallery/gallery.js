@@ -25,7 +25,9 @@ let importPreferences={channels:existingChannels,
   heightMode:"off",mapping:true,modelTier:"high"};
 function baseRecipe(asset, tier=selection(asset).modelTier){
   const heightMode=asset.kind==="decal"&&importPreferences.heightMode==="displacement"?"bump":importPreferences.heightMode;
-  return {channels:[...importPreferences.channels],
+  const channels=[...importPreferences.channels];
+  if(asset.kind==="decal"&&!channels.includes("Alpha"))channels.push("Alpha");
+  return {channels,
     mapping:importPreferences.mapping,heightMode,modelTier:tier||importPreferences.modelTier};
 }
 function meshPicker(value){
@@ -38,47 +40,54 @@ function meshPicker(value){
   select.value=value||importPreferences.modelTier;
   return select;
 }
-function channelPicker(selected, label, disabled=[], keys=Object.keys(importChannels)){
+function channelPicker(selected, label, keys=Object.keys(importChannels)){
   const group=el("fieldset","channel-picker"), checks=[];
   group.append(el("legend",null,label));
   for(const key of keys){
     const row=el("label",null,importChannels[key]), input=el("input");
-    input.type="checkbox";input.checked=selected.includes(key);input.disabled=disabled.includes(key);
+    input.type="checkbox";input.checked=selected.includes(key);
     input.dataset.channel=key;
-    if(input.disabled)row.title=tr("在导入设置中启用");
     row.prepend(input);group.append(row);
     checks.push([key,input]);
   }
   return {node:group,read:()=>checks.filter(([,input])=>input.checked).map(([key])=>key),
     apply:values=>checks.forEach(([key,input])=>{input.checked=values.includes(key)})};
 }
-function sharedRecipeControls(initial,allowHeight=true,decal=false){
+function optionalRecipe(asset,initial){
+  const details=el("details","import-override"), decal=asset.kind==="decal";
+  const channels=channelPicker([],"导入贴图通道");
+  const heightCheck=channels.node.querySelector('[data-channel="Height"]');
   const controls=el("div","recipe-controls"), mapping=el("input"), height=el("select");
-  mapping.type="checkbox";height.disabled=!allowHeight;
+  mapping.type="checkbox";
   const mappingLabel=el("label",null,"自动添加纹理坐标");mappingLabel.prepend(mapping);
   const heightLabel=el("label","field","高度贴图模式");
-  for(const [key,label] of Object.entries({off:"关闭",bump:"仅凹凸",displacement:"真置换"})){
+  for(const [key,label] of Object.entries({bump:"仅凹凸",displacement:"真置换"})){
     if(decal&&key==="displacement")continue;
     const option=el("option",null,label);option.value=key;height.append(option);
   }
   heightLabel.append(height);controls.append(mappingLabel,heightLabel);
-  const apply=recipe=>{mapping.checked=recipe.mapping;height.value=recipe.heightMode};
-  apply(initial);
-  return {node:controls,read:()=>({mapping:mapping.checked,heightMode:height.value}),apply};
-}
-function optionalRecipe(asset){
-  const details=el("details","import-override");
-  details.append(el("summary",null,"本次导入设置"));
-  const defaults=()=>baseRecipe(asset), initial=defaults();
-  const disabled=extraChannels.filter(channel=>!initial.channels.includes(channel)||(channel==="Height"&&initial.heightMode==="off"));
-  const channels=channelPicker(initial.channels,"导入贴图通道",disabled),
-    shared=sharedRecipeControls(initial,!disabled.includes("Height"),asset.kind==="decal");
-  let overridden=false;
-  details.addEventListener("change",()=>{overridden=true});
-  details.append(channels.node,shared.node,button("恢复默认",()=>{
-    const values=defaults();channels.apply(values.channels);shared.apply(values);overridden=false;
+  if(decal){
+    const alpha=channels.node.querySelector('[data-channel="Alpha"]');
+    alpha.disabled=true;
+    alpha.parentElement.title=tr("贴花需要透明度");
+  }
+  const updateHeight=()=>{height.disabled=!heightCheck.checked};
+  heightCheck.addEventListener("change",updateHeight);
+  let tier;
+  const apply=recipe=>{
+    channels.apply(decal?[...recipe.channels,"Alpha"]:recipe.channels);
+    mapping.checked=recipe.mapping;
+    height.value=recipe.heightMode==="displacement"&&!decal?"displacement":"bump";
+    tier=recipe.modelTier;
+    updateHeight();
+  };
+  apply({...baseRecipe(asset),...initial});
+  details.append(el("summary",null,"本次导入设置"),channels.node,controls,button("恢复默认",()=>{
+    apply(baseRecipe(asset));
+    details.dispatchEvent(new Event("change",{bubbles:true}));
   }));
-  return {node:details,read:()=>overridden?{...shared.read(),channels:channels.read(),modelTier:defaults().modelTier}:defaults()};
+  return {node:details,read:()=>({channels:channels.read(),mapping:mapping.checked,
+    heightMode:heightCheck.checked?height.value:"off",modelTier:tier})};
 }
 function rpc(op,data={},onPreview){
  const id=requestId();return new Promise((resolve,reject)=>{pending.set(id,{resolve,reject,onPreview});chrome.webview.postMessage({id,op,...data});});
@@ -165,7 +174,7 @@ function packagePickers(sizePicker,modelPicker){
    modelPicker.disabled=isRaw;
  };
 }
-function renderDownloads(target,files,submit,preferred,asset,allowImport=false){
+function renderDownloads(target,files,submit,preferred,asset,allowImport=false,override=optionalRecipe(asset)){
  if(!files.length){target.append(el("p",null,"此商品无可用的 Blender 格式"));return}
  const label=el("label","field","可用文件"), select=el("select"), auto=el("option",null,"自动");
  select.append(auto);auto.value="";
@@ -179,7 +188,6 @@ function renderDownloads(target,files,submit,preferred,asset,allowImport=false){
  label.append(select);
  const modelLabel=el("label","field","首选模型精度"), modelPicker=meshPicker(preferred?.modelTier);
  modelLabel.append(modelPicker);modelLabel.hidden=asset.kind!=="3d-model";
- const override=optionalRecipe(asset);
  const actions=el("div","controls");
  const selectedFile=()=>files.find(file=>file.uid===select.value);
  const syncPickers=packagePickers(sizePicker,modelPicker);
@@ -196,7 +204,9 @@ function renderDownloads(target,files,submit,preferred,asset,allowImport=false){
    try{
      const requested={k:Number(sizePicker.value),modelTier:modelLabel.hidden?undefined:modelPicker.value};
      if(select.value)requested.fileId=select.value;
-     await submit(requested,{...override.read(),modelTier:requested.modelTier||importPreferences.modelTier},importAfter);
+     const recipe=override.read();
+     if(requested.modelTier)recipe.modelTier=requested.modelTier;
+     await submit(requested,recipe,importAfter);
    }finally{
      sizePicker.disabled=select.disabled=false;
      modelPicker.disabled=file?.packageTier==="raw";
@@ -207,7 +217,9 @@ function renderDownloads(target,files,submit,preferred,asset,allowImport=false){
  if(importButton)actions.append(importButton);
  actions.append(button(allowImport?"仅下载":"加入下载队列",()=>prepare(false),allowImport?"":"primary"));
  select.addEventListener("change",syncFile);
- target.append(labelK,modelLabel,label,override.node,actions);
+ target.append(labelK,modelLabel,label);
+ if(!override.node.isConnected)target.append(override.node);
+ target.append(actions);
 }
 function importSettings(copy,requested,uid,recipe){
  return {hash:copy.hash,k:copy.k,textureK:requested.k,uid,recipe};
@@ -242,7 +254,7 @@ function alternativeLabel(choice){
   return [choice.local?tr("已缓存"):"",choice.format,choice.converted?tr("Fab 转码"):"",mesh,spec,
     choice.bytes?size(choice.bytes):"",choice.name].filter(Boolean).join(" · ");
 }
-async function resolveConflictInInspect(uid,choice,job=null){
+async function resolveConflictInInspect(uid,choice,job=null,recipe=null,requested=null){
   const before=version;
   let asset=tiles.get(uid)?.asset;
   if(!asset||!asset.local.some(copy=>copy.hash===choice.localHash)){
@@ -253,21 +265,48 @@ async function resolveConflictInInspect(uid,choice,job=null){
     toast("本地缓存文件已删除，请重新下载");
     return;
   }
-  inspectAsset(asset,null,false,{hash:choice.localHash,message:choice.message,candidates:choice.candidates||[],jobId:job?.id,queueDocument:job?.queueDocument});
+  inspectAsset(asset,null,false,{hash:choice.localHash,message:choice.message,candidates:choice.candidates||[],
+    jobId:job?.id,queueDocument:job?.queueDocument,recipe:job?.recipe||recipe,
+    textureK:job?.textureK||requested?.k,modelTier:job?.modelTier||requested?.modelTier});
 }
-function handleVariantResult(asset,requested,result,retry){
+function handleVariantResult(asset,requested,result,retry,recipe){
+  if(result.state==="textures"){showMaterialChoices(result);return}
   if(result.state!=="confirm"){showVariantResult(asset.uid,requested,result);return}
   const before=version;
   showVariantChoices(result.choices,async choice=>{
     if(before!==version)return;
-    if(choice.candidates?.length){await resolveConflictInInspect(asset.uid,choice);return}
+    if(choice.candidates?.length){await resolveConflictInInspect(asset.uid,choice,null,recipe,requested);return}
     const selected={...requested,fileId:choice.fileId,localHash:choice.localHash,modelMember:choice.modelMember};
     const resolved=await retry(selected);
-    if(before===version)handleVariantResult(asset,requested,resolved,retry);
+    if(before===version)handleVariantResult(asset,requested,resolved,retry,recipe);
   });
+}
+function showMaterialChoices(result){
+  const dialog=$("#variantConfirm"), target=$("#variantAlternatives");
+  $("#variantConfirmHeading").textContent=tr("需要选择贴图");
+  const status=el("p","asset-feedback",result.message);
+  status.role="status";
+  target.replaceChildren(status);
+  const before=version;
+  for(const option of result.options){
+    target.append(button(option.label,async()=>{
+      const controls=[...target.querySelectorAll("button")];
+      controls.forEach(control=>control.disabled=true);
+      try{
+        const next=await rpc("materialChoice",{token:result.token,job:result.job,choice:option.id});
+        if(!next||before!==version||!dialog.open)return;
+        if(next.state==="textures"){showMaterialChoices(next);return}
+        dialog.close();toast(next.message);poll();
+      }catch(error){status.textContent=tr(error.message)}
+      finally{controls.forEach(control=>control.disabled=false)}
+    },"variant-alternative"));
+  }
+  if(!dialog.open)dialog.showModal();
+  layoutFab();
 }
 function showVariantChoices(choices,onSelect){
   const dialog=$("#variantConfirm"), target=$("#variantAlternatives");
+  $("#variantConfirmHeading").textContent=tr("请确认可用的资产规格");
   target.replaceChildren();
   for(const [index,choice] of choices.entries()){
     target.append(button(alternativeLabel(choice),async()=>{
@@ -280,30 +319,39 @@ function showVariantChoices(choices,onSelect){
 }
 $("#variantConfirmClose").onclick=()=>$("#variantConfirm").close();
 $("#variantConfirm").onclose=()=>layoutFab();
-function localActions(asset,copy,target,pinned=false,preferred=selection(asset),conflictHint=null){
+function localActions(asset,copy,target,pinned,preferred,conflictHint,override){
  const controls=el("div","controls"), feedback=el("p","asset-feedback");
  feedback.role="status";
  const custom=el("details","asset-options");
- custom.append(el("summary",null,"规格与导入选项"));
- let selected=null;
- const override=optionalRecipe(asset);
- const recipe=()=>({...override.read(),modelTier:preferred.modelTier||importPreferences.modelTier});
- const request=()=>({...importSettings(copy,preferred,asset.uid,recipe()),...selected?.()});
+ const summary=el("summary",null,"规格与导入选项");
+ custom.append(summary);
+ const manualFiles=new Map();
+ let selected=null,manualMode,manualAttachment,publish=null,memberRevision=0;
+ let publishing=false,sendingFiles=false;
+ const recipe=()=>{
+   const value=override.read();
+   if(preferred.modelTier)value.modelTier=preferred.modelTier;
+   return value;
+ };
+ const automaticRequest=()=>importSettings(copy,preferred,asset.uid,recipe());
+ const request=()=>({...automaticRequest(),...selected?.()});
  const use=button("导入",async()=>{
    use.disabled=true;
    try{
      const requested={k:preferred.k,modelTier:preferred.modelTier,localHash:pinned?copy.hash:undefined};
-     const submit=choice=>transferVariant(asset,choice,true,recipe());
+     const submittedRecipe=recipe();
+     const submit=choice=>transferVariant(asset,choice,true,submittedRecipe);
      const result=await submit(requested);
-     handleVariantResult(asset,requested,result,submit);
+     handleVariantResult(asset,requested,result,submit,submittedRecipe);
      feedback.textContent=tr(result.message);
    }catch(e){feedback.textContent=tr(e.message)}
    finally{use.disabled=false}
  },"primary");
  controls.append(use);
  if(hasFabBrowser && asset.kind!=="decal"){
-   const publish=button("加入 Blender 资产库",async()=>{
-     publish.disabled=true;
+   publish=button("加入 Blender 资产库",async()=>{
+     if(publishing)return;
+     publish.disabled=publishing=true;
      feedback.textContent=tr("正在生成 Blender 资产…");
      try{
        const result=await rpc("addNativeAsset",request());
@@ -311,7 +359,7 @@ function localActions(asset,copy,target,pinned=false,preferred=selection(asset),
        feedback.textContent=tr(state)+" · "+result.library+" · "+result.title;
        toast(feedback.textContent);
      }catch(e){feedback.textContent=tr(e.message)}
-     finally{publish.disabled=false}
+     finally{publishing=false;publish.disabled=memberRevision>0&&!selected}
    });
    controls.append(publish);
  }
@@ -346,17 +394,23 @@ function localActions(asset,copy,target,pinned=false,preferred=selection(asset),
  deleteRow.append(keepBtn,confirmDeleteBtn);
  deleteConfirm.append(el("p",null,"确认删除此本地缓存？仅删除本机文件，不影响 Epic 账号云端资产。"),deleteRow);
  controls.append(deleteBtn);
- custom.ontoggle=async()=>{
-   if(!custom.open||custom.dataset.loaded)return;
+ const loadMembers=async()=>{
+   const revision=++memberRevision;
    custom.dataset.loaded="1";
-   const loading=el("p",null,"正在读取…");custom.append(loading);
+   const loading=el("p",null,"正在读取…");
+   custom.replaceChildren(summary,loading);
+   selected=null;
+   if(publish)publish.disabled=true;
    try{
-     const result=await rpc("members",request());
+     const result=await rpc("members",automaticRequest());
+     if(revision!==memberRevision||!custom.isConnected)return;
      const label=el("label","field","导入模式"), mode=el("select");
      ["模型","材质","贴花"].forEach((text,index)=>{
        const option=el("option",null,text);option.value=index;mode.append(option);
      });
-     mode.value=result.mode;label.append(mode);loading.replaceWith(label);
+     mode.value=manualMode??result.mode;
+     mode.onchange=()=>{manualMode=mode.value};
+     label.append(mode);loading.replaceWith(label);
      if(result.conflict||conflictHint?.message)custom.append(el("p","multi-model-hint",conflictHint?.message||result.conflict));
      if(result.modelCount>1){
        custom.append(el("p","multi-model-hint","包内含 "+result.modelCount+" 个模型文件，已自动优先选择主模型；如需其他部件请在下方勾选切换。"));
@@ -364,9 +418,11 @@ function localActions(asset,copy,target,pinned=false,preferred=selection(asset),
      const conflictSet=new Set(conflictHint?.candidates||[]);
      const checks=result.names.map(name=>{
        const field=el("label","member"), input=el("input");
-       input.type="checkbox";input.checked=result.files.includes(name);
+       input.type="checkbox";
        input.disabled=(result.disabled||[]).includes(name);
-       if(input.disabled)field.title=tr("此贴图通道未在导入设置中启用");
+       input.checked=!input.disabled&&(manualFiles.get(name)??result.files.includes(name));
+       input.onchange=()=>manualFiles.set(name,input.checked);
+       if(input.disabled)field.title=tr("此贴图通道未在本次导入中启用");
        if(conflictSet.has(name))field.classList.add("conflict-candidate");
        field.append(input,document.createTextNode(name));custom.append(field);
        return [name,input];
@@ -380,15 +436,19 @@ function localActions(asset,copy,target,pinned=false,preferred=selection(asset),
          const opt=el("option","name",[tr(att.fmt),att.bytes?size(att.bytes):"",att.name].filter(Boolean).join(" · "));
          opt.value=att.hash;attSelect.append(opt);
        }
+       if(manualAttachment&&result.attachments.some(att=>att.hash===manualAttachment))attSelect.value=manualAttachment;
+       attSelect.onchange=()=>{manualAttachment=attSelect.value};
        attLabel.append(attSelect);custom.append(attLabel);
      }
      selected=()=>({mode:Number(mode.value),files:checks.filter(([,input])=>input.checked&&!input.disabled).map(([name])=>name),...(attSelect?.value?{attachments:[{hash:attSelect.value}]}:{})});
      const finishConflict=async(independent)=>{
-       submitFiles.disabled=independentFiles.disabled=true;
+       if(sendingFiles)return;
+       submitFiles.disabled=independentFiles.disabled=sendingFiles=true;
        try{
          const msg=await rpc("send",{...request(),...(independent?{independent:true}:{}),
            ...(conflictHint?.jobId?{job:conflictHint.jobId,queueDocument:conflictHint.queueDocument}:{})});
-         toast(msg);
+         if(msg?.state==="textures"){showMaterialChoices(msg);return}
+         toast(msg?.message||msg);
          if(conflictHint?.jobId){
            await poll();
            if(custom.isConnected && $("#inspect").open)$("#inspect").close();
@@ -396,14 +456,22 @@ function localActions(asset,copy,target,pinned=false,preferred=selection(asset),
        }catch(error){
          feedback.textContent=tr(error.message);
        }finally{
-         submitFiles.disabled=independentFiles.disabled=false;
+         submitFiles.disabled=independentFiles.disabled=sendingFiles=false;
        }
      };
      const submitFiles=button("按所选文件导入",()=>finishConflict(false));
      const independentFiles=button("创建独立副本",()=>finishConflict(true));
      custom.append(submitFiles,independentFiles);
-   }catch(e){loading.textContent=tr(e.message);delete custom.dataset.loaded}
+     if(publish)publish.disabled=publishing;
+   }catch(e){
+     if(revision!==memberRevision||!custom.isConnected)return;
+     loading.textContent=tr(e.message);
+     custom.append(button("重试",loadMembers));
+     delete custom.dataset.loaded;
+   }
  };
+ custom.ontoggle=()=>{if(custom.open&&!custom.dataset.loaded)loadMembers()};
+ override.node.onchange=()=>{if(custom.open||custom.dataset.loaded)loadMembers()};
  target.replaceChildren(controls,deleteConfirm,feedback,override.node,custom);
  if(conflictHint&&(!conflictHint.hash||conflictHint.hash===copy.hash)){
    custom.open=true;
@@ -412,7 +480,9 @@ function localActions(asset,copy,target,pinned=false,preferred=selection(asset),
 }
 function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
  const dialog=$("#inspect"), spec=dialog.querySelector(".specs"), picture=dialog.querySelector("img");
- const preferred=selection(a);
+ const preferred={...selection(a)};
+ if(conflictHint?.textureK)preferred.k=conflictHint.textureK;
+ if(conflictHint?.modelTier)preferred.modelTier=conflictHint.modelTier;
  dialog.querySelector("h2").textContent=a.title;
  dialog.dataset.uid=a.uid;
  const src=img?.currentSrc||img?.getAttribute("src")||(a.thumb?.startsWith("https://covers.invalid/")?a.thumb:"");
@@ -425,6 +495,7 @@ function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
    layoutFab();
    return;
  }
+ const override=optionalRecipe(a,conflictHint?.recipe);
  const copies=a.local.filter(file=>!isAttachment(a,file));
  if(copies.length){
    const label=el("label","field","已下载"), files=el("select"), commands=el("div","local-actions");
@@ -442,7 +513,7 @@ function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
    const update=()=>{
      const advanced={k:Number(sizePicker.value),modelTier:labelTier.hidden?undefined:modelPicker.value};
      const copy=selectedFile()||preferredFile(copies,advanced);
-     localActions(a,copy,commands,Boolean(files.value),advanced,conflictHint);
+     localActions(a,copy,commands,Boolean(files.value),advanced,conflictHint,override);
    };
    files.onchange=()=>{syncPickers(selectedFile());update()};
    sizePicker.onchange=modelPicker.onchange=update;
@@ -463,9 +534,9 @@ function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
        renderDownloads(target,files,async(requested,recipe,importAfter)=>{
          const submit=choice=>transferVariant(a,choice,importAfter,recipe);
          const result=await submit(requested);
-         handleVariantResult(a,requested,result,submit);
+         handleVariantResult(a,requested,result,submit,recipe);
          if(result.state==="cached"||result.state==="queued")dialog.close();
-       },preferred,a,true);
+       },preferred,a,true,override);
      }catch(e){target.replaceChildren(el("p",null,e.message),button("重试",list))}
    };
    target.append(button("查看其他 Fab 规格",list));spec.append(target);
@@ -1337,11 +1408,7 @@ function card(a,preview=false,previous){
  star.setAttribute("aria-pressed",String(a.favorite));star.title=tr(a.favorite?"取消收藏":"收藏");photo.append(star);
  const gear=button("⋯",()=>inspectAsset(a,img),"options");gear.title=gear.ariaLabel=tr("规格与导入选项");photo.append(gear);
  if(a.bridge){
-   node.refreshActions=variantControls(a,photo);
-   node.refreshActions?.();
-   const actions=el("div","actions");
-   actions.append(button(a.connected?"查看规格":"重新定位",a.connected?()=>inspectAsset(a,img):openBridgeLibrary,"primary"));
-   body.append(actions,el("small","texture-info",a.connected?"Bridge 资产":"Bridge 素材库未连接"));
+   bridgeCard(node,photo,body,a);
    return node;
  }
  if(a.discovery){
@@ -1360,7 +1427,7 @@ function card(a,preview=false,previous){
      const submit=choice=>transferVariant(a,choice,true,recipe);
      const result=await submit(requested);
      if(before!==version||!node.isConnected)return;
-     handleVariantResult(a,requested,result,submit);
+     handleVariantResult(a,requested,result,submit,recipe);
      if(result.state==="missing"&&node.isConnected&&selection(a).k===requested.k&&selection(a).modelTier===requested.modelTier)
        inspectAsset(a,img,true);
    }catch(e){
@@ -1504,14 +1571,16 @@ function paintJobs(){const grid=$("#grid"), current=document.activeElement;
  if(j.id===currentJob)restoreFocus=row;
  if(j.state==="待选择"&&j.confirmations?.length){
    const direct=j.confirmations.length===1&&j.confirmations[0].candidates?.length;
-   actionButton("select",direct?"去详情选择":"选择规格",async()=>{
+   const material=j.confirmations[0].texturePrompt;
+   actionButton("select",material?"需要选择贴图":direct?"去详情选择":"选择规格",async()=>{
+     if(material){showMaterialChoices(j.confirmations[0]);return}
      if(direct)return resolveConflictInInspect(j.uid,j.confirmations[0],j);
      showVariantChoices(j.confirmations,async choice=>{
        if(choice.candidates?.length){
          await resolveConflictInInspect(j.uid,choice,j);
          return;
        }
-       const result=await rpc("variant",{uid:j.uid,queueDocument:j.queueDocument,selection:{mode:"locked",textureK:j.textureK||2,modelTier:j.modelTier||"high",localHash:choice.localHash||j.cachedHash,modelMember:choice.modelMember},import:true});
+       const result=await rpc("variant",{uid:j.uid,queueDocument:j.queueDocument,selection:{mode:"locked",textureK:j.textureK||2,modelTier:j.modelTier||"high",localHash:choice.localHash||j.cachedHash,modelMember:choice.modelMember},recipe:j.recipe,import:true});
        toast(result.message);
        if(result.state==="cached"){await rpc("control",{job:j.id,queueDocument:j.queueDocument,action:"remove"}).catch(()=>{});await poll();}
      });

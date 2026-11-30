@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request
 
-from . import bl_info, catalog, scene, network, asset_library, bridge, storage, cover_http, variants
+from . import bl_info, catalog, scene, network, asset_library, bridge, storage, cover_http, variants, companions
 from .free_task import FreeTask, retry_after_seconds
 
 
@@ -33,7 +33,7 @@ _submission = ContextVar("fab_project_submission", default=None)
 CACHE_WRITES = {
     "addNativeAsset", "bridgeCancel", "bridgeImport", "bridgePublish", "bridgeRemove", "bridgeScan",
     "clearCovers", "clearJobs", "control", "deleteLocal", "favorite", "freeInfo", "freePause", "freeStart",
-    "get", "login", "logout", "pick", "queueListing", "saveSettings", "send", "submitBatch", "variant",
+    "get", "login", "logout", "pick", "queueListing", "saveSettings", "send", "submitBatch", "variant", "materialChoice",
 }
 
 
@@ -163,6 +163,7 @@ class Gallery:
         self.library_sync_attempts=0
         self.fab_retry_until=0.0
         self.listing_checks={}
+        self.companions=companions.ModelCompanions(self)
         self.batch_plans={}
         self.online_revision=0
         self.asset_builder=asset_library.Builder(cache,self.stop)
@@ -280,6 +281,7 @@ class Gallery:
             self.library_sync_attempts=0
             if previous is not None:
                 self.clear_online_caches()
+                self.companions.pending.clear()
                 self.claims.pause.set()
             self.cancel_other_account_jobs(uid)
             return uid,self.library_revision
@@ -296,6 +298,14 @@ class Gallery:
     def job_account_current(self, job):
         account = job.get("account")
         return not self.stop.is_set() and not self.logged_out and bool(account) and self.library_account in {None, account}
+
+    def dispatching_job(self):
+        current = _import_dispatch.get()
+        return current[1] if current and current[0] is self else None
+
+    def expected_material_account(self):
+        job = self.dispatching_job()
+        return job["account"] if job else self.library_account
 
     def library_session(self, request_id=None, *, automatic=False, if_idle=False):
         # Serialize observations so that an older response cannot restore a previous account.
@@ -536,16 +546,20 @@ class Gallery:
         current = _import_dispatch.get()
         if current and current[0] is self:
             _, job = current
-            if job["state"] != "下载中" or not self.job_account_current(job):
-                raise ValueError("Fab 账号或任务状态已变更，请重新提交")
-            receipt = uuid.uuid4().hex
-            request = dict(request, queueIntent=dict(job=job["id"], id=receipt))
-            catalog.atomic_json(self.box/(receipt+".json"), request)
-            job.update(state="等待", receipt=receipt)
+            with self.lock:
+                if job["state"] != "下载中" or not self.job_account_current(job):
+                    raise ValueError("Fab 账号或任务状态已变更，请重新提交")
+                self.check_submission_project(origin)
+                receipt = uuid.uuid4().hex
+                request = dict(request, queueIntent=dict(job=job["id"], id=receipt))
+                catalog.atomic_json(self.box/(receipt+".json"), request)
+                job.update(state="等待", receipt=receipt)
         else:
             with self.lock:
                 if self.stop.is_set():
                     raise ValueError("窗口已关闭")
+                if (q or {}).get("materialAccount") and not self.job_account_current(dict(account=q["materialAccount"])):
+                    raise ValueError("Fab 账号已变更，请从当前账号重新提交")
                 self.check_submission_project(origin)
                 if self.queued_file(request.get("source", {}).get("file")):
                     raise ValueError("该文件已有任务，请打开下载队列查看")
@@ -598,6 +612,8 @@ class Gallery:
                 data["awaitingImport"] = True
             if j["state"] == "待选择":
                 data["awaitingChoice"] = True
+                if j.get("materialPrompt"):
+                    data["materialPrompt"] = j["materialPrompt"]
                 if j.get("notice"):
                     data["notice"] = j["notice"]
                 if j.get("confirmations"):
@@ -1230,14 +1246,16 @@ class Gallery:
         finally:
             with self.lock:self.cover_pending.discard(uid)
 
-    def card(self,r):
+    def card(self,r,*,bridge_index=None):
         if r.get("bridge"):
             uid = r["key"]
             self.assets[uid] = r
-            key = hashlib.sha256(uid.encode()).hexdigest()
-            thumb = "https://covers.invalid/" + key if (self.cache / "previews" / (key + ".img")).is_file() else ""
-            return dict(uid=uid, title=r["title"], kind=r["kind"], thumb=thumb, local=[], localOnly=True,
-                        bridge=True, connected=r["connected"], favorite=self.favorite_path(uid).exists())
+            if bridge_index is None:
+                bridge_index = self.bridge.snapshot()
+            models = self.bridge.variants(uid, bridge_index)["models"] if r["connected"] else []
+            return dict(uid=uid, title=r["title"], kind=r["kind"], thumb=self.bridge.cached_cover(uid),
+                        local=[], localOnly=True, bridge=True, bridgeModels=models, connected=r["connected"],
+                        favorite=self.favorite_path(uid).exists())
         self.wait_initial_scan()
         uid=r.get("uid") or r["hash"]
         prior=self.assets.get(uid)
@@ -1292,7 +1310,8 @@ class Gallery:
                     if actual!=category and not actual.startswith(category+"--"):del grouped[uid]
             rows=sorted(grouped.values(),key=lambda r:r.get("title") or r["name"])
             total=max(1,(len(rows)+23)//24);page=min(page,total)
-            return dict(items=[self.card(r) for r in rows[(page-1)*24:page*24]],page=page,more=page<total,total=total,
+            return dict(items=[self.card(r, bridge_index=bridge_index) for r in rows[(page-1)*24:page*24]],
+                        page=page,more=page<total,total=total,
                         bridgeRevision=bridge_index["revision"] if bridge_index is not None else None)
         api_op="discover" if q.get("scope")=="discover" else "library"
         is_library=api_op=="library"
@@ -1371,17 +1390,18 @@ class Gallery:
                     if actual!=category and not actual.startswith(category+"--"):
                         del grouped[uid]
             index=(sorted(grouped.values(),key=lambda r:(r.get("title") or r["name"],r.get("key") or r.get("uid") or r["hash"])),
-                   bridge_index["revision"] if bridge_index is not None else None)
+                   bridge_index)
             with self.lock:
                 self.check_page_request(q)
                 if len(self.local_feed_indices)>=4:
                     self.local_feed_indices.pop(next(iter(self.local_feed_indices)))
                 self.local_feed_indices[prefix]=index
-        rows,bridge_revision=index
-        cards=[self.card(r) for r in rows[offset:offset+36]]
+        rows,bridge_index=index
+        cards=[self.card(r, bridge_index=bridge_index) for r in rows[offset:offset+36]]
         self.check_page_request(q)
         next_cursor=str(offset+36) if offset+36<len(rows) else ""
-        return dict(items=cards,nextCursor=next_cursor,more=bool(next_cursor),bridgeRevision=bridge_revision)
+        return dict(items=cards,nextCursor=next_cursor,more=bool(next_cursor),
+                    bridgeRevision=bridge_index["revision"] if bridge_index is not None else None)
 
     def stream_page(self,q):
         self.check_page_request(q)
@@ -2108,6 +2128,9 @@ class Gallery:
             else:
                 notice = ""
             if importing:
+                companion = self.companions.prepare(chosen["record"], chosen["plan"], frozen)
+                if companion:
+                    return companion
                 self.emit_import(chosen["plan"],frozen)
             message = self.import_notice() if importing else "该规格已缓存"
             full_message = f"{message} · {notice}" if notice else message
@@ -2196,7 +2219,24 @@ class Gallery:
         job = self.jobs.get(file_id)
         return job if job and (job["active"] or job["state"] in {"等待", "下载中", "暂停"}) else None
 
-    def enqueue(self,q,verified=None,*,variant=None):
+    def join_queued_file(self, job, uid, account, origin, companion):
+        if companion is None:
+            message = "该文件已有任务，请打开下载队列查看"
+            if self.dispatching_job():
+                raise ValueError(message)
+            return message
+        if job["state"] not in {"等待", "下载中", "暂停"}:
+            raise ValueError("贴图任务正在结束，请稍后重试")
+        if job.get("account") != account or job["asset"]["uid"] != uid or job.get("_journal") != self.journal:
+            raise ValueError("已排队的贴图属于其他账号或工程")
+        task = dict(kind="companion", request=companion)
+        if job.get("task") and (job["task"] != task or job.get("_origin") != origin):
+            raise ValueError("贴图已有其他导入任务，请在完成后重试")
+        job.update(task=task, _origin=origin, notice="正在补贴图 · " + job["file"]["name"])
+        self.persist(job)
+        return "已加入下载队列"
+
+    def enqueue(self,q,verified=None,*,variant=None,companion=None):
         origin = self.submission_target(q)
         if q.get("import") and "project_directory" not in q:
             q=dict(q,project_directory=self.project_directory)
@@ -2208,11 +2248,11 @@ class Gallery:
             self.check_submission_project(origin)
             if verified and not self.job_account_current(verified):
                 raise ValueError("Fab 账号已变更，请从当前账号重新提交")
-            if self.queued_file(q.get("file")):
-                current = _import_dispatch.get()
-                if current and current[0] is self:
-                    raise ValueError("该文件已有任务，请打开下载队列查看")
-                return "该文件已有任务，请打开下载队列查看"
+            parent = self.dispatching_job()
+            if parent and (parent["state"] != "下载中" or not self.job_account_current(parent)):
+                raise ValueError("账号或任务状态已变更，请重新提交")
+            if existing := self.queued_file(q.get("file")):
+                return self.join_queued_file(existing, uid, (verified or {}).get("account"), origin, companion)
             rows=list(self.local_by_asset.get(uid,{}).values())
         r=verified["asset"] if verified else self.assets.get(uid) or q.get("source") or (rows[0] if rows else None)
         if not r:raise ValueError("找不到资产来源")
@@ -2224,6 +2264,10 @@ class Gallery:
             if (q.get("file") and (a.get("file")==q["file"] or q["file"] in a.get("fileIds", ()))) or (not q.get("file") and cached_resolution(a)==k and (not fmt or af==fmt)):
                 if not catalog.package_valid(self.cache, a["hash"], a.get("bytes")):
                     continue
+                if companion is not None:
+                    plan = companion["model"]
+                    model = self.selected_copy(dict(uid=uid, hash=plan["hash"]))
+                    return self.companions.attach(model, plan, companion, a, account=verified["account"])
                 if q.get("import"):self.send(a,k,q)
                 return self.import_notice() if q.get("import") else "该规格已缓存"
         if r.get("discovery"):raise ValueError("请先通过 Fab 确认入库，再从我的库下载")
@@ -2237,15 +2281,14 @@ class Gallery:
             raise ValueError("请先登录 Fab")
         kind, request = ("variant", dict(variant, files=opts)) if variant is not None else (
             "intent", q if q.get("import") else None)
+        if companion is not None:
+            kind, request = "companion", companion
         with self.lock:
             self.check_submission_project(origin)
             if not self.job_account_current({"account": account}):
                 raise ValueError("Fab 账号已变更，请从当前账号重新提交")
-            if self.queued_file(f["uid"]):
-                current = _import_dispatch.get()
-                if current and current[0] is self:
-                    raise ValueError("该文件已有任务，请打开下载队列查看")
-                return "该文件已有任务，请打开下载队列查看"
+            if existing := self.queued_file(f["uid"]):
+                return self.join_queued_file(existing, uid, account, origin, companion)
             old = self.jobs.get(f["uid"])
             journal = old.get("_journal", self.journal) if old else self.journal
             if journal and not self.lease(f["uid"], journal):raise ValueError("另一个 Blender 窗口正在处理此规格")
@@ -2259,6 +2302,8 @@ class Gallery:
                          account=account,task=task,done=0,total=f["bytes"] or 0,speed=0,route="",error="",etag="",
                          part=self.cache/"partial"/(uuid.uuid4().hex+".part"))
             job.update(_journal=journal, _origin=origin)
+            if companion is not None:
+                job["notice"]="正在补贴图 · "+f["name"]
             try:
                 self.persist(job)
             except BaseException:
@@ -2351,7 +2396,7 @@ class Gallery:
             source["k"] = edge//1024 if edge % 1024 == 0 else 0
         attachments_spec = []
         att_records = q.get("attachments") or []
-        if not att_records and mode == 0 and source.get("fmt") == "FBX" and not any(
+        if not att_records and not q.get("geometryOnly") and mode == 0 and source.get("fmt") == "FBX" and not any(
                 Path(n).suffix.lower() in catalog.IMAGES for n in chosen) and not original_files and r.get("uid"):
             # Auto-pair ONLY if there is a single cached texture/attachment package for this listing
             # whose texture set uniquely matches the model or title (never guess on Untitled).
@@ -2361,7 +2406,9 @@ class Gallery:
                     if c["hash"] != r["hash"] and cached_format(c) in {"贴图", "附件"}
                     and (self.cache / "packages" / c["hash"]).is_file()
                 ]
-            if len(sibling_recs) == 1:
+            sibling_recs = companions.preferred(sibling_recs, (recipe or network.DEFAULT_IMPORT)["channels"])
+            if (len(sibling_recs) == 1 and companions.channel_name(sibling_recs[0]["name"]) is None
+                    and companions.package_rank(sibling_recs[0], (recipe or network.DEFAULT_IMPORT)["channels"]) < 2):
                 cand = sibling_recs[0]
                 cand_names = catalog.local_files(self.cache, cand)
                 cand_images = [n for n in cand_names if Path(n).suffix.lower() in catalog.IMAGES]
@@ -2386,14 +2433,14 @@ class Gallery:
                 att_names = catalog.local_files(self.cache, att_rec)
                 att_chosen = att_item.get("files")
                 if att_chosen is None:
-                    att_chosen = catalog.default_files(
-                        att_names,
-                        tex_k,
-                        scene.role,
-                        dimensions=self.texture_dimensions(att_rec),
-                        channels=recipe["channels"] if recipe is not None else None,
-                        height_mode=recipe["heightMode"] if recipe is not None else "off",
-                    )
+                    try:
+                        att_chosen = catalog.default_files(att_names, tex_k, scene.role, dimensions=self.texture_dimensions(att_rec),
+                            channels=recipe["channels"] if recipe is not None else None,
+                            height_mode=recipe["heightMode"] if recipe is not None else "off", model_attachment=True)
+                    except catalog.AmbiguousTextureSelection:
+                        if not (q.get("import") or q.get("op") == "send"):
+                            raise
+                        att_chosen = [n for n in att_names if Path(n).suffix.lower() in catalog.IMAGES]
                 elif not set(att_chosen) <= set(att_names):
                     raise ValueError("所选附件成员不存在")
                 if att_chosen:
@@ -2453,6 +2500,9 @@ class Gallery:
         request=self.local_import(r,k,q,names)
         if q.get("files") is not None:
             catalog.atomic_json(self.cache/"records"/(r["hash"]+".gallery"),{k:request[k] for k in ("files","mode")})
+        companion = self.companions.prepare(r, request, q)
+        if companion:
+            return companion
         self.emit_import(request,q)
 
     def add_native_asset(self,q):
@@ -2624,12 +2674,22 @@ class Gallery:
     def dispatch_job(self, job, record):
         task = job.get("task")
         if not task:
-            job["state"] = "完成"
-            return
+            with self.lock:
+                if job["state"] == "下载中" and not job.get("task"):
+                    job["state"] = "完成"
+                    return
+                task = job.get("task")
+            if not task:
+                return
         token = _import_dispatch.set((self, job))
         try:
             plan = task["request"]
-            if task["kind"] == "variant":
+            if task["kind"] == "companion":
+                main = plan["model"]
+                model = self.selected_copy(dict(uid=job["asset"]["uid"], hash=main["hash"]))
+                result = self.companions.attach(model, main, plan, record, account=job["account"])
+                job["notice"] = result["message"]
+            elif task["kind"] == "variant":
                 snapshot = dict(asset=job["asset"], files=plan["files"], account=job["account"])
                 selection = {key: value for key, value in plan.items() if key != "files"}
                 if "selection" in plan:
@@ -2648,24 +2708,27 @@ class Gallery:
                         selection_obj.pop("fileId", None)
                     selection["selection"] = selection_obj
                 result = self.request_variant(dict(selection, uid=job["asset"]["uid"]), snapshot)
+                if result["state"] == "textures":
+                    return
                 if result["state"] == "confirm":
-                    job.update(
-                        state="待选择",
-                        error="",
-                        notice=result.get("message") or "请在详情中手动选择",
-                        confirmations=result.get("choices", []),
-                    )
+                    with self.lock:
+                        if job["state"] == "下载中" and self.job_account_current(job):
+                            job.update(state="待选择", error="", notice=result.get("message") or "请在详情中手动选择",
+                                       confirmations=result.get("choices", []))
                     return
                 if result["state"] == "missing":
                     job["notice"] = ""
                     raise ValueError(result.get("message") or "Fab 文件没有可导入的模型或贴图")
-                job["notice"] = result.get("notice") or ""
+                job["notice"] = result.get("notice") or (result.get("message", "") if result["state"] == "queued" else "")
                 job["error"] = ""
                 job.pop("confirmations", None)
             else:
-                self.send(record, job["file"]["k"], plan)
-            if not job.get("receipt") and job["state"] not in {"待选择", "已取消", "失败"}:
-                job["state"] = "完成"
+                result = self.send(record, job["file"]["k"], plan)
+                if isinstance(result, dict):
+                    job["notice"] = result["message"]
+            with self.lock:
+                if not job.get("receipt") and job["state"] == "下载中" and self.job_account_current(job):
+                    job["state"] = "完成"
         finally:
             _import_dispatch.reset(token)
 
@@ -2689,8 +2752,8 @@ class Gallery:
                     return
                 j["cachedHash"] = rec["hash"]
                 j["done"] = j["total"] = (self.cache/"packages"/rec["hash"]).stat().st_size
-                self.dispatch_job(j, rec)
-                path.unlink(missing_ok=True)
+            self.dispatch_job(j, rec)
+            path.unlink(missing_ok=True)
         except Exception as e:
             if j["state"]=="下载中":j.update(state="失败",error=str(e),notice="")
         finally:
@@ -2755,12 +2818,12 @@ class Gallery:
 
     def project_request(self,q):
         op = q.get("op")
-        if op in {"get","variant","send","queueListing","bridgeImport","submitBatch","control","clearJobs"}:
+        if op in {"get","variant","send","queueListing","bridgeImport","submitBatch","control","clearJobs","materialChoice"}:
             q = dict(q)
             if op not in {"control", "clearJobs"}:
                 q.setdefault("project_directory", self.project_directory)
             if targets := getattr(self, "targets", None):
-                selection = op in {"send","bridgeImport"} or q.get("action") == "resume" or bool(q.get("import"))
+                selection = op in {"send","bridgeImport","materialChoice"} or q.get("action") == "resume" or bool(q.get("import"))
                 q["_origin"] = targets.capture(selection=selection)
         return q
 
@@ -2792,21 +2855,83 @@ class Gallery:
             previous = job.copy()
             job["_origin"] = self.submission_target(q)
             self.hold_job_asset(job)
-            job["state"] = "下载中"
-            token = _import_dispatch.set((self, job))
-            try:
-                self.send(record, int(q["k"]), q)
-                job.update(error="", notice="", task=dict(kind="intent", request={**q, "import": True}))
-                job.pop("confirmations", None)
+            job.update(state="下载中", active=True)
+        token = _import_dispatch.set((self, job))
+        try:
+            result = self.send(record, int(q["k"]), q)
+            with self.lock:
+                if job["state"] not in {"已取消", "暂停"} and self.job_account_current(job):
+                    job.update(error="", task=dict(kind="intent", request={**q, "import": True}))
+                    if not result or result.get("state") != "textures":
+                        job.pop("confirmations", None)
+                        job["notice"] = result["message"] if result else ""
+                        if not job.get("receipt"):
+                            job["state"] = "完成"
+            return result or self.import_notice()
+        except Exception:
+            with self.lock:
+                if job["state"] == "下载中":
+                    self.release_job_asset(job)
+                    job.clear()
+                    job.update(previous)
+            raise
+        finally:
+            _import_dispatch.reset(token)
+            with self.lock:
+                job["active"] = False
                 self.persist(job)
-            except Exception:
-                self.release_job_asset(job)
-                job.clear()
-                job.update(previous)
-                raise
-            finally:
-                _import_dispatch.reset(token)
-            return self.import_notice()
+
+    def material_choice(self, q):
+        token = q.get("token")
+        if not isinstance(token, str):
+            raise ValueError("贴图选择已失效，请重新导入")
+        if q.get("job") and self.library_account is None:
+            self.library_session()
+        with self.lock:
+            job = self.jobs.get(q.get("job"))
+            if q.get("job"):
+                if not job or job["state"] != "待选择" or job["active"] or not self.job_account_current(job):
+                    raise ValueError("账号或任务状态已变更，请重新提交")
+                prompt = job.get("materialPrompt")
+            else:
+                prompt = self.companions.pending.get(token)
+            if not prompt or prompt["token"] != token:
+                raise ValueError("贴图选择已失效，请重新导入")
+            if prompt["account"] and not self.job_account_current(prompt):
+                raise ValueError("Fab 账号已变更，请从当前账号重新提交")
+            origin = (self.submission_target(q) if job and job.get("restored") and not job.get("_origin")
+                      else prompt["origin"])
+            self.check_submission_project(origin)
+            if job:
+                job.update(state="下载中", active=True, _origin=origin)
+            else:
+                del self.companions.pending[token]
+        dispatch = _import_dispatch.set((self, job)) if job else None
+        submission = _submission.set((self, origin))
+        try:
+            result = self.companions.complete_choice(prompt, q.get("choice"), q.get("path"))
+            with self.lock:
+                if job and job.get("materialPrompt") is prompt and job["state"] != "已取消":
+                    job.pop("materialPrompt", None)
+                    job.pop("confirmations", None)
+                    if not job.get("receipt"):
+                        job.update(state="完成", notice=result["message"])
+            return result
+        except Exception:
+            with self.lock:
+                if job and job["state"] == "下载中":
+                    job["state"] = "待选择"
+                elif not job:
+                    self.companions.pending[token] = prompt
+            raise
+        finally:
+            _submission.reset(submission)
+            if dispatch is not None:
+                _import_dispatch.reset(dispatch)
+            if job:
+                with self.lock:
+                    job["active"] = False
+                    self.persist(job)
 
     def handle(self,q):
         if "_origin" not in q and getattr(self, "targets", None):
@@ -2997,7 +3122,9 @@ class Gallery:
         if op=="send":
             if q.get("job"):
                 return self.send_pending_choice(q)
-            self.send(self.selected_copy(q),int(q["k"]),q);return self.import_notice()
+            return self.send(self.selected_copy(q),int(q["k"]),q) or self.import_notice()
+        if op=="materialChoice":
+            return self.material_choice(q)
         if op=="pick":
             rec=catalog.add_package(self.cache,Path(q["path"]))
             self.record_local(rec)
@@ -3024,6 +3151,8 @@ class Gallery:
                                cachedHash=job.get("cachedHash"),
                                confirmations=job.get("confirmations",[]),
                                directory=str(self.cache/"packages") if job["state"] in {"完成","待选择"} else "")
+                    if job["state"] == "待选择" and plan.get("recipe"):
+                        row["recipe"] = plan["recipe"]
                     rows.append(row)
                 return rows
         if op=="clearJobs":

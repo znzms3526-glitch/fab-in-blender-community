@@ -125,6 +125,7 @@ def stage_request(cache, project, request):
     if attachments := request.get("attachments"):
         att_paths = []
         att_records = {}
+        slot_paths = {}
         for att in attachments:
             att_files = att.get("files") or []
             if not att_files:
@@ -133,6 +134,9 @@ def stage_request(cache, project, request):
             att_req = dict(hash=att["hash"], name=att.get("name", ""), files=att_files, mode=1,
                            source=att.get("source") or {})
             staged_att = storage.stage(cache, project, att_req, asset_root=root, checks=att_checks)
+            by_member = dict(zip(att_files, staged_att))
+            for slot, members in att.get("slotFiles", {}).items():
+                slot_paths.setdefault(slot, []).extend(by_member[name] for name in members)
             for member, p in zip(att_files, staged_att):
                 att_paths.append(p)
                 att_records[storage.resolved_path(p)] = (att.get("source") or {"hash": att["hash"], "name": att.get("name", "")},
@@ -140,6 +144,7 @@ def stage_request(cache, project, request):
         if att_paths:
             request["_attachment_paths"] = att_paths
             request["_attachment_records"] = att_records
+            request["_slot_paths"] = slot_paths
     request["_file_checks"] = checks
     return paths
 
@@ -233,7 +238,7 @@ def material_recipe(req):
 
 
 def _preserved_glb(req):
-    if req["mode"] == 0:
+    if req["mode"] == 0 and not req.get("attachments"):
         return next((member for member in req["files"] if Path(member).suffix.lower() == ".glb"), None)
     return None
 
@@ -246,7 +251,8 @@ def signature(req):
         source = model_source(req.get("source", {}), req["files"])
         parts.extend((origin_identity(source), source["modelMember"], sorted(req.get("originalFiles", ())), recipe))
     attachments = [
-        (attachment["hash"], sorted(attachment["files"]), origin_identity(attachment.get("source") or {}))
+        (attachment["hash"], sorted(attachment["files"]), origin_identity(attachment.get("source") or {}),
+         attachment.get("slotFiles", {}))
         for attachment in req.get("attachments", ())
         if attachment.get("files")
     ]
@@ -311,6 +317,10 @@ def place(ctx, paths, req):
         options["recipe"] = req["recipe"]
     if req.get("_original_paths"):
         options["original_images"] = tuple(req["_original_paths"].values())
+    if req.get("_attachment_paths") or req.get("bridgeTextureVariant"):
+        options.update(companion=True, slot_paths=req.get("_slot_paths"))
+    if req.get("_attachment_paths"):
+        options["primary_images"] = [p for p in paths if p.suffix.lower() in storage.IMAGES]
     all_paths = [*paths, *req.get("_attachment_paths", ())]
     objects = scene.import_files(ctx, all_paths, mode, name, **options)
     meshes = [o for o in objects if o.type == "MESH"]

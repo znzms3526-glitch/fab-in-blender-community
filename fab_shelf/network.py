@@ -84,10 +84,9 @@ def import_recipe(settings, kind, override=None):
         raise ValueError("导入设置无效")
     chosen = override or {}
     channels = _import_channels(chosen.get("channels", default))
-    channels = [key for key in channels if key in DEFAULT_CHANNELS or key in default]
     options = _import_options({**preferences, **chosen}, allow_raw=True)
-    if preferences["heightMode"] == "off":
-        options["heightMode"] = "off"
+    if "Height" in channels and "channels" in chosen and "heightMode" not in chosen and options["heightMode"] == "off":
+        options["heightMode"] = "bump"
     return _effective_recipe(kind, channels, options)
 
 

@@ -66,8 +66,8 @@ verifyFixture().then(
 """.replace("__ASSET_ID__", ASSET_ID)
 
 
-def prepare_host(root):
-    runtime = REPO / "fab_shelf" / "runtime"
+def prepare_host(root, *, runtime=None, script=UI_SCRIPT):
+    runtime = runtime or REPO / "fab_shelf" / "runtime"
     host = root / "host"
     shutil.copytree(runtime / "gallery", host / "gallery")
     for name in ("Gallery091.exe", "WebView2Loader.dll", "Microsoft.Web.WebView2.Core.dll",
@@ -76,7 +76,7 @@ def prepare_host(root):
     index = host / "gallery" / "index.html"
     document = index.read_text(encoding="utf8")
     index.write_text(document.replace("</body>", '<script src="window-test.js"></script></body>'), encoding="utf8")
-    (index.parent / "window-test.js").write_text(UI_SCRIPT, encoding="utf8")
+    (index.parent / "window-test.js").write_text(script, encoding="utf8")
     return host / "Gallery091.exe"
 
 

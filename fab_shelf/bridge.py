@@ -24,6 +24,8 @@ UNSUPPORTED = {".uasset", ".obj", ".abc", ".gltf", ".usd", ".usdz"}
 PREVIEWS = {".png", ".jpg", ".jpeg"}
 SKIP_FOLDERS = {"thumbs", "previews", "support", "temp", "uasset", ".git"}
 SCANNING = {"discovering", "scanning"}
+EXTRA_CHANNEL = {"AO": "AO", "Specular": "Specular", "Height": "Height",
+                 "Bump": "Height", "Displacement": "Height"}
 
 
 def read_index(path):
@@ -202,6 +204,16 @@ def variant_plans(record, model):
     embedded = {name: tuple(size) if size else None for name, size in dimensions.items()
                 if model and name.startswith(model + "#image-")}
 
+    def files_at(candidates, tier):
+        files = catalog.default_files(models + candidates, tier, role, chosen=model, dimensions=dimensions)
+        # The inventory also describes optional channels that this single import can enable.
+        for name in candidates:
+            channel = EXTRA_CHANNEL.get(role(Path(name)))
+            if channel and (len(models) <= 1 or name in catalog.default_files(
+                    models + [name], tier, role, chosen=model, channels=(channel,), height_mode="bump")):
+                files.append(name)
+        return files
+
     def can_apply(files):
         if not embedded:
             return True
@@ -215,8 +227,7 @@ def variant_plans(record, model):
     plans = {}
     for size in levels:
         candidates = [name for name in textures if tuple(dimensions.get(name) or ()) == size]
-        files = catalog.default_files(models + candidates, max(size) / 1024, role,
-                                      chosen=model, dimensions=dimensions)
+        files = files_at(candidates, max(size) / 1024)
         if any(name in candidates for name in files) and can_apply(files):
             plans[f"{size[0]}x{size[1]}"] = (size, files)
     sizes = set(embedded.values())
@@ -228,7 +239,7 @@ def variant_plans(record, model):
         if name not in dimensions:
             unknown[catalog.size(name)].append(name)
     for tier, candidates in sorted(unknown.items()):
-        files = catalog.default_files(models + candidates, tier or 2, role, chosen=model, dimensions=dimensions)
+        files = files_at(candidates, tier or 2)
         if any(name in candidates for name in files) and can_apply(files):
             key = "original" if len(unknown) == 1 else f"original-{tier}"
             plans[key] = (None, files)
@@ -256,6 +267,9 @@ class BridgeLibrary:
         self.index = None
         self.stamp = None
         self.upgrade_revision = None
+        self.variants_revision = None
+        self.variants_by_uid = {}
+        self.records_by_variant_uid = {}
 
     def index_stamp(self):
         try:
@@ -442,11 +456,25 @@ class BridgeLibrary:
                                       kind=record["kind"], connected=available))
         return rows
 
-    def options(self, uid, index):
+    def variants(self, uid, index):
+        """Derive file choices from this immutable scan, once per displayed asset."""
+        with self.lock:
+            if self.variants_revision != index["revision"]:
+                self.variants_by_uid.clear()
+                grouped = {}
+                for key, record in index["records"].items():
+                    grouped.setdefault("bridge:" + record["id"], []).append((key, record))
+                self.records_by_variant_uid = grouped
+                self.variants_revision = index["revision"]
+            if uid not in self.variants_by_uid:
+                self.variants_by_uid[uid] = self._variants(self.records_by_variant_uid.get(uid, ()))
+            return self.variants_by_uid[uid]
+
+    @staticmethod
+    def _variants(records):
         choices = {}
-        for key, record in index["records"].items():
-            if uid != "bridge:" + record["id"]:
-                continue
+        summaries = []
+        for key, record in records:
             models = sorted((name for name in record["members"] if Path(name).suffix.lower() in storage.MODELS),
                             key=lambda name: (Path(name).suffix.lower(), model_lod(name) or 0, name))
             for model in models if record["kind"] == "3d-model" else [None]:
@@ -454,22 +482,23 @@ class BridgeLibrary:
                 if variants:
                     choice = hashlib.sha256(json.dumps([key, model]).encode()).hexdigest()
                     choices[choice] = (key, record, model, variants)
-        return choices
+                    tiers = model_tiers(record, model)
+                    summaries.append(dict(id=choice, fmt=Path(model).suffix[1:].upper() if model else "贴图",
+                                          lod=model_lod(model) if model else None, name=model or key,
+                                          modelTier=tiers[0] if tiers else None, modelTiers=tiers,
+                                          sizes=[dict(id=size, pixels=pixels,
+                                                      label=", ".join(Path(n).name for n in names if n != model)
+                                                      if not pixels else "")
+                                                 for size, (pixels, names) in variants.items()]))
+        return dict(choices=choices, models=summaries)
 
     def detail(self, uid):
         index = self.snapshot()
         available = connected(index["root"])
-        result = []
-        if available:
-            for choice, (key, record, model, variants) in self.options(uid, index).items():
-                tiers = model_tiers(record, model)
-                result.append(dict(id=choice, fmt=Path(model).suffix[1:].upper() if model else "贴图",
-                                   lod=model_lod(model) if model else None, name=Path(model or key).name,
-                                   modelTier=tiers[0] if tiers else None, modelTiers=tiers,
-                                   sizes=[dict(id=size, pixels=pixels,
-                                               label=", ".join(Path(n).name for n in names if n != model) if not pixels else "")
-                                          for size, (pixels, names) in variants.items()]))
-        return dict(connected=available, models=result)
+        return dict(connected=available, models=self.variants(uid, index)["models"] if available else [])
+
+    def options(self, uid, index):
+        return self.variants(uid, index)["choices"]
 
     def request(self, uid, choice_id, size_id, recipe=None):
         index = self.snapshot()
@@ -477,11 +506,15 @@ class BridgeLibrary:
         if not connected(index["root"]):
             raise ValueError("Bridge 素材库未连接")
         try:
-            key, record, model, variants = self.options(uid, index)[choice_id]
+            choices = self.options(uid, index)
+            key, record, model, variants = choices[choice_id]
             pixels, names = variants[size_id]
         except KeyError:
             raise ValueError("此 Bridge 规格已变化，请重新打开详情") from None
         if recipe is None:
+            names = [name for name in names if role(Path(name)) not in EXTRA_CHANNEL]
+            if not names:
+                raise ValueError("所选规格没有可用的已启用贴图通道")
             return self.request_members(root, key, record, model, pixels, names)
         dims = record["dimensions"]
         lod = (model_lod(model) or 0) if model else None
@@ -496,7 +529,7 @@ class BridgeLibrary:
             model_path = folder / storage.safe_member(model)
             inspect = catalog.glb_original_files if suffix == ".glb" else catalog.fbx_original_files
             original = inspect(model_path, Path(model).name, model, record["members"])
-        if suffix == ".glb":
+        if suffix == ".glb" and names == [model]:
             selected = [model]
         else:
             selected = catalog.default_files(
@@ -521,7 +554,12 @@ class BridgeLibrary:
         sizes = [list(dims[member]) if dims.get(member) else None for member in all_members
                  if Path(member).suffix.lower() in storage.IMAGES]
         if suffix == ".glb":
-            sizes.extend(value for name, value in dims.items() if name.startswith(model + "#image-"))
+            replacements = [member for member in selected if member != model]
+            if replacements:
+                request["bridgeTextureVariant"] = True
+            labels = record.get("imageNames", {})
+            sizes.extend(value for name, value in dims.items() if name.startswith(model + "#image-")
+                         and not (name in labels and storage.matching_texture(labels[name], replacements)))
         source["textureSizes"] = sizes or [None]
         edges = {max(size) if size else 0 for size in sizes}
         edge = next(iter(edges)) if len(edges) == 1 else 0
@@ -558,11 +596,17 @@ class BridgeLibrary:
             source["modelFormat"] = source["fmt"]
         return dict(hash=digest, name=name, source=source, mode=mode, files=names)
 
+    def cover_path(self, uid):
+        return self.cache / "previews" / (hashlib.sha256(uid.encode()).hexdigest() + ".img")
+
+    def cached_cover(self, uid):
+        path = self.cover_path(uid)
+        return "https://covers.invalid/" + path.name if path.is_file() else ""
+
     def cover(self, uid):
-        index = self.snapshot()
-        key = hashlib.sha256(uid.encode()).hexdigest()
-        path = self.cache / "previews" / (key + ".img")
+        path = self.cover_path(uid)
         if not path.exists():
+            index = self.snapshot()
             root = Path(index["root"])
             for record in index["records"].values():
                 if uid != "bridge:" + record["id"] or not record["preview"]:
@@ -586,7 +630,7 @@ class BridgeLibrary:
                 finally:
                     tmp.unlink(missing_ok=True)
                 break
-        return "https://covers.invalid/" + key if path.exists() else ""
+        return self.cached_cover(uid)
 
 
 def source_files(cache, source, names):

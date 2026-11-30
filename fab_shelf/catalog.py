@@ -9,6 +9,7 @@ import struct
 import tempfile
 import zipfile
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 from urllib.request import urlopen, Request
@@ -510,7 +511,7 @@ def pick_primary_model(models, *, title="", sizes=None, model_tier="high"):
     return _primary_model(family or models, title, sizes)
 
 
-def _fbx_image_references(stream, limit):
+def _fbx_image_references(stream, limit, material_names=None, slot_references=None):
     if stream.read(len(_FBX_MAGIC)) != _FBX_MAGIC:
         return ()
     version_data = stream.read(4)
@@ -518,6 +519,7 @@ def _fbx_image_references(stream, limit):
         return ()
     header = struct.Struct("<QQQB" if struct.unpack("<I", version_data)[0] >= 7500 else "<IIIB")
     references, embedded = set(), set()
+    materials, image_nodes, connections = {}, {}, []
 
     def collect(end, depth):
         found = set()
@@ -533,6 +535,24 @@ def _fbx_image_references(stream, limit):
                 raise ValueError("无效的 FBX 节点边界")
             name = stream.read(name_length)
             property_end = stream.tell() + property_bytes
+            node_id = None
+            if depth == 1 and name in (b"Material", b"Texture", b"Video") and property_bytes >= 9:
+                if stream.read(1) == b"L":
+                    node_id = struct.unpack("<q", stream.read(8))[0]
+                if name == b"Material" and node_id is not None and property_bytes >= 14:
+                    if stream.read(1) == b"S":
+                        length = struct.unpack("<I", stream.read(4))[0]
+                        if 0 < length <= min(4096, property_end - stream.tell()):
+                            label = stream.read(length).split(b"\0", 1)[0].decode("utf8", errors="replace")
+                            if label:
+                                materials[node_id] = label.removeprefix("Material::")
+                stream.seek(property_end)
+            if depth == 1 and name == b"C" and slot_references is not None and 25 <= property_bytes:
+                if stream.read(1) == b"S" and stream.read(4) == b"\x02\x00\x00\x00" and stream.read(2) in (b"OO", b"OP"):
+                    edge = stream.read(18)
+                    if len(edge) == 18 and edge[0] == edge[9] == ord("L"):
+                        connections.append((struct.unpack_from("<q",edge,1)[0], struct.unpack_from("<q",edge,10)[0]))
+                stream.seek(property_end)
             if depth == 2 and properties and property_bytes >= 5:
                 type_code = stream.read(1)
                 length = struct.unpack("<I", stream.read(4))[0]
@@ -541,15 +561,26 @@ def _fbx_image_references(stream, limit):
                     found.add(stream.read(length).decode("utf8", errors="replace").strip("\x00"))
                 elif name == b"Content" and type_code == b"R" and length and stream.tell() + length <= property_end:
                     content = True
-            elif name in ((b"Objects",) if depth == 0 else (b"Video", b"Texture") if depth == 1 else ()):
+            elif name in ((b"Objects", b"Connections") if depth == 0 else (b"Video", b"Texture") if depth == 1 else ()):
                 stream.seek(property_end)
                 sub_refs, sub_content = collect(node_end, depth + 1)
                 if depth == 1:
                     (embedded if sub_content else references).update(sub_refs)
+                    if node_id is not None:
+                        image_nodes[node_id] = sub_refs
             stream.seek(node_end)
         return found, content
 
     collect(limit, 0)
+    if material_names is not None:
+        material_names.update(materials.values())
+    if slot_references is not None:
+        for child, parent in connections:
+            if child in image_nodes and parent in image_nodes:
+                image_nodes[parent].update(image_nodes[child])
+        for child, parent in connections:
+            if child in image_nodes and parent in materials:
+                slot_references.setdefault(materials[parent], set()).update(image_nodes[child] - embedded)
     return references - embedded
 
 
@@ -579,31 +610,81 @@ def _image_members(names):
     return images
 
 
-def fbx_original_files(blob, package_name, model_member, names):
-    if not model_member or PurePosixPath(model_member).suffix.lower() != ".fbx":
-        return []
-    images = _image_members(names)
-    if not images:
-        return []
+@lru_cache(maxsize=256)
+def _model_image_manifest(blob, stamp, model_member):
+    slots = set()
+    slot_refs = {}
     try:
         with _model_stream(blob, model_member) as (stream, size):
-            if size > _FBX_METADATA_LIMIT:
-                return []
-            references = _fbx_image_references(stream, size)
+            if model_member.lower().endswith(".fbx"):
+                refs = _fbx_image_references(stream, size, slots, slot_refs) if size <= _FBX_METADATA_LIMIT else ()
+                return tuple(sorted(refs)), tuple(sorted(slots)), slot_refs
+            if model_member.lower().endswith(".glb"):
+                doc, _ = _glb_document(stream)
+                if isinstance(doc, dict):
+                    slots.update(m["name"] for m in doc.get("materials", ()) if isinstance(m, dict) and isinstance(m.get("name"), str))
+                    refs = [unquote(i["uri"]) for i in doc.get("images", ()) if isinstance(i, dict)
+                            and isinstance(i.get("uri"), str) and i["uri"] and not i["uri"].lower().startswith("data:")]
+                    images, textures = doc.get("images", []), doc.get("textures", [])
+                    def image_refs(value):
+                        if isinstance(value, dict):
+                            for key, item in value.items():
+                                if key.lower().endswith("texture") and isinstance(item, dict):
+                                    ix = item.get("index")
+                                    if type(ix) is int and 0 <= ix < len(textures):
+                                        source = textures[ix].get("source")
+                                        if type(source) is int and 0 <= source < len(images) and isinstance(images[source].get("uri"), str):
+                                            yield unquote(images[source]["uri"])
+                                else:
+                                    yield from image_refs(item)
+                    slot_refs = {m["name"]:set(image_refs(m)) for m in doc.get("materials", ())
+                                 if isinstance(m, dict) and isinstance(m.get("name"), str)}
+                    return tuple(refs), tuple(sorted(slots)), slot_refs
     except (OSError, KeyError, ValueError, EOFError, RuntimeError, struct.error, zipfile.BadZipFile):
-        return []
+        pass
+    return (), (), {}
+
+
+def model_image_files(blob, model_member, names, *, missing_slots=None):
+    """Separate satisfiable authored references from references needing a companion file."""
+    refs, slots, slot_refs = _model_image_manifest(blob, package_fingerprint(fs_path(blob)), model_member)
+    images = _image_members(names)
     parent = PurePosixPath(model_member.replace("\\", "/").casefold()).parent.as_posix()
-    chosen = set()
-    for ref in references:
+    chosen, missing = set(), set()
+    for ref in refs:
         name = ref.replace("\\", "/").casefold()
         relative = posixpath.normpath(posixpath.join(parent, name))
         basename = PurePosixPath(name).name
         exact = images.get(relative) or images.get(name)
-        matches = exact or [member for path, members in images.items()
-                            if PurePosixPath(path).name == basename for member in members]
+        matches = exact or ([member for path, members in images.items()
+                             if PurePosixPath(path).name == basename for member in members]
+                            if model_member.lower().endswith(".fbx") else [])
         if len(matches) == 1:
             chosen.add(matches[0])
-    return sorted(chosen)
+        elif basename:
+            missing.add(basename)
+            if missing_slots is not None:
+                for slot, used in slot_refs.items():
+                    if ref in used:
+                        missing_slots.setdefault(slot, set()).add(basename)
+    return sorted(chosen), sorted(missing), slots
+
+
+def texture_sets_for_slot(name, keys):
+    tokens = tuple(t for t in re.findall(r"[a-z0-9]+", re.sub(r"\.\d+$", "", name.casefold()))
+                   if t not in {"mi", "m", "mat", "material", "t"})
+    if not tokens:
+        return []
+    words = set(tokens)
+    exact = [key for key in keys if key[1] == tokens]
+    matched = [key for key in keys if key[1] and (words <= set(key[1]) or set(key[1]) <= words)]
+    return exact or matched or [key for key in keys if words <= set(re.findall(r"[a-z0-9]+", str(key[0]).casefold()))]
+
+
+def fbx_original_files(blob, package_name, model_member, names):
+    if not model_member or not model_member.lower().endswith(".fbx") or not _image_members(names):
+        return []
+    return model_image_files(blob, model_member, names)[0]
 
 
 def glb_original_files(blob, package_name, model_member, names):
@@ -691,7 +772,7 @@ def filter_texture_files(names, role, *, channels, height_mode):
 
 
 def default_files(names, tier, role, chosen=None, dimensions=None, *, title="", sizes=None,
-                  model_tier="high", channels=None, height_mode="off", texture_set=None):
+                  model_tier="high", channels=None, height_mode="off", texture_set=None, model_attachment=False):
     goal = {"LIGHT": 1, "STANDARD": 2, "HIGH": 4}.get(tier, tier)
     models = sorted(n for n in names if Path(n).suffix.lower() in MODELS)
     if chosen is not None:
@@ -766,7 +847,7 @@ def default_files(names, tier, role, chosen=None, dimensions=None, *, title="", 
         set_key = texture_set(member_path(n)) if texture_set is not None else parsed["set_key"]
         groups.setdefault((set_key, channel), []).append((n, parsed))
 
-    if not model and len({sk for sk, _ in groups}) > 1 and (texture_set is not None or channels is not None):
+    if not model and not model_attachment and len({sk for sk, _ in groups}) > 1 and (texture_set is not None or channels is not None):
         all_candidates = sorted({n for grp in groups.values() for n, _ in grp})
         raise AmbiguousTextureSelection(
             "包内贴图来自不同材质套，请在详情中手动选择",

@@ -81,6 +81,10 @@ main:has(> #localSources:not([hidden])):has(> #bridgeBanner:not([hidden])){grid-
 .inspect-body:has(>img[hidden]){grid-template-columns:minmax(0,1fr)}
 .bridge-specs .field{display:grid;gap:6px;margin:0 0 10px}
 .bridge-specs select{width:100%;min-width:0}
+.bridge-levels[hidden]{display:none}
+.bridge-levels .bridge-value{font-size:12px;padding:2px 5px;color:var(--accent)}
+.bridge-choice{max-width:100%;min-width:0;padding:2px 4px;font-size:12px}
+.bridge-size .bridge-choice{vertical-align:middle}
 .card .primary{min-width:68px}
 .photo .mesh-levels button{min-width:24px}
 .channel-picker{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;border:1px solid var(--line);border-radius:6px;margin:0;padding:9px}
@@ -95,6 +99,9 @@ main:has(> #localSources:not([hidden])):has(> #bridgeBanner:not([hidden])){grid-
 .import-preset-options label,#preferences .import-preset-options label{display:flex;align-items:center;gap:4px;margin:0}
 #preferences .import-preset-options input[type=radio]{width:auto;margin:0;padding:0;accent-color:var(--accent)}
 .import-form-note{color:var(--muted);line-height:1.45}
+.download-folder{display:flex;align-items:center;gap:8px;margin-bottom:5px}
+#preferences .download-folder input{flex:1;min-width:0;margin:0;width:auto}
+.download-folder button{flex:none}
 .recipe-controls,.import-override,#variantAlternatives,#batchConfirmations{display:grid;gap:8px}
 .import-override{margin:9px 0}
 .import-override[open]>*+*{margin-top:7px}

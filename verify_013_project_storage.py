@@ -11,6 +11,7 @@ import bpy
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from verify_012 import png_bytes, write_zip_package
+from fab_shelf import project_import_directory
 from fab_shelf import project_assets, scene, storage
 
 
@@ -29,6 +30,7 @@ def run():
 
         bpy.ops.wm.read_factory_settings(use_empty=False)
         assert project_assets.configured_directory() == ""
+        assert project_import_directory() is None
         assert project_assets.asset_root(project) == project / "Assets" / "Fab"
         assert project_assets.set_directory(str(first)) == str(first)
         donor = bpy.data.scenes.new("Source scene")
@@ -64,6 +66,7 @@ def run():
         bpy.ops.wm.save_as_mainfile(filepath=str(blend))
         bpy.ops.wm.open_mainfile(filepath=str(blend))
         assert project_assets.configured_directory() == str(second)
+        assert project_import_directory() == second
         paths = project_assets.stage_request(cache, project, queued)
         assert paths == [first / digest / member for member in queued["files"]]
         obj = bpy.context.active_object
@@ -135,8 +138,21 @@ def run():
         bpy.ops.wm.open_mainfile(filepath=str(blend))
         assert project_assets.configured_directory() == str(second)
         assert not list(project_assets.missing_images(cache))
+        moved = root / "另存的新工程" / "next.blend"
+        moved.parent.mkdir()
+        bpy.ops.wm.save_as_mainfile(filepath=str(moved), relative_remap=True)
+        assert project_import_directory() == second
+        previous_images = {img.name: resolved_image(img) for img in bpy.data.images if img.get("fab_member")}
         assert project_assets.set_directory("") == ""
-        assert project_assets.configured_directory() == ""
+        assert project_import_directory() == moved.parent / "Assets" / "Fab"
+        new_paths = project_assets.stage_request(cache, moved.parent, dict(queued, project_directory=""))
+        assert new_paths == [project_import_directory() / digest / member for member in queued["files"]]
+        assert all(p.is_file() for p in new_paths)
+        bpy.ops.wm.save_as_mainfile(filepath=str(blend), relative_remap=True)
+        bpy.ops.wm.open_mainfile(filepath=str(blend))
+        assert project_assets.configured_directory() == "" and project_import_directory() == project / "Assets" / "Fab"
+        assert {img.name: resolved_image(img) for img in bpy.data.images if img.get("fab_member")} == previous_images
+        assert all(path.is_file() for path in previous_images.values())
 
     if os.name == "nt":
         image = SimpleNamespace(filepath="", packed_file=None)
