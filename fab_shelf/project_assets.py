@@ -463,7 +463,7 @@ def _binding_origin(image, origin):
     return "unknown"
 
 
-def _bindings(obj, mat):
+def texture_bindings(obj, mat):
     origin = texture_origin(obj, mat)
     return [[list(path), img.name, img.filepath, reference(img).get("hash"), img.get("fab_member"),
              img.colorspace_settings.name, img.alpha_mode, bool(img.packed_file), list(img.size),
@@ -471,12 +471,12 @@ def _bindings(obj, mat):
             for path, node in bound_textures(mat) if (img := node.image)]
 
 
-def capture_texture_target(obj, mat):
+def capture_texture_target(obj, mat, *, bindings=None):
     for block, key in ((obj, "fab_target"), (mat, "fab_material_target")):
         if not block.get(key):
             block[key] = uuid.uuid4().hex
     return dict(name=obj.name, id=obj["fab_target"], material=mat.name, materialId=mat["fab_material_target"],
-                bindings=_bindings(obj, mat), runtime=_TARGET_RUNTIME,
+                bindings=texture_bindings(obj, mat) if bindings is None else bindings, runtime=_TARGET_RUNTIME,
                 objectSession=getattr(obj, "session_uid", None), materialSession=getattr(mat, "session_uid", None))
 
 
@@ -499,7 +499,7 @@ def _upgrade_materials(obj, req):
     if "materialId" in target:
         materials = [mat for mat in materials if mat.get("fab_material_target") == target["materialId"]
                      and (not current_runtime or target.get("materialSession") == getattr(mat, "session_uid", None))
-                     and bindings_match(_bindings(obj, mat), target.get("bindings"))]
+                     and bindings_match(texture_bindings(obj, mat), target.get("bindings"))]
     if not materials:
         raise ValueError("原目标材质或已绑定贴图发生改变，请重新选择")
     source = req["source"]
@@ -550,12 +550,29 @@ def missing_upgrade(texture_k, names=()):
     return ValueError(f"当前资产缺少完整的 {texture_k}K 贴图，未修改材质{examples}")
 
 
+def _binding_kind(row):
+    if len(row) > 9:
+        return row[9]
+    return "owned" if row[4] else "foreign"
+
+
+def upgrade_noop(bindings, texture_k):
+    """Return an informational result only for known, unchanged bindings."""
+    relevant = [row for row in bindings if _binding_kind(row) != "foreign"]
+    if not relevant:
+        return "当前材质没有可切换的 Fab 外部贴图"
+    if all(len(row) >= 9 and row[8] and max(row[8]) == texture_k * 1024
+           and _binding_kind(row) == "owned" for row in relevant):
+        return f"当前材质已是 {texture_k}K，无需切换"
+    return ""
+
+
 def upgrade_members(bindings, texture_k):
     required = set()
     for row in bindings:
         path, name, _, _, member = row[:5]
-        origin = row[9] if len(row) > 9 else "owned" if member else "foreign"
-        if origin == "foreign" or (len(row) >= 9 and max(row[8]) == texture_k * 1024):
+        origin = _binding_kind(row)
+        if origin == "foreign" or (origin == "owned" and len(row) >= 9 and max(row[8]) == texture_k * 1024):
             continue
         if origin != "owned" or not member or len(path) != 1:
             raise missing_upgrade(texture_k, [member or name])
@@ -570,6 +587,43 @@ def same_upgrade_model(origin, members):
     expected = model_source(origin)["modelMember"]
     return not expected or any(Path(member).suffix.lower() == ".fbx"
                                and _texture_family(member) == _texture_family(expected) for member in models)
+
+
+def alternate_model(origin, members, required, images):
+    """Suggest a whole FBX only. This relaxed comparison must never authorize a node swap."""
+    from . import variants
+
+    source = model_source(origin)["modelMember"]
+    meshes = [m for m in members if Path(m).suffix.lower() == ".fbx"]
+    if not source or not required or len(meshes) != 1 or Path(source).suffix.lower() != ".fbx":
+        return None
+    other = meshes[0]
+
+    def order(name):
+        return variants.mesh_hint(name), variants.filename_lod(name)
+
+    def family(name):
+        folders, base = _texture_family(name)
+        def stripped(words):
+            return tuple(w for w in words if not variants.PACKAGE_TIER.fullmatch(w)
+                         and not variants.LOD_TAG.fullmatch(w))
+        return tuple(parts for folder in folders if (parts := stripped(folder))), stripped(base)
+
+    old, new = order(source), order(other)
+    if old == new or not any(a is not None and b is not None and a != b for a, b in zip(old, new)):
+        return None
+    if family(source) != family(other):
+        return None
+    available = [family(name) for name in images]
+    needed = {family(name) for name in required}
+    if len(needed) != len(required) or not all(available.count(key) == 1 for key in needed):
+        return None
+
+    def label(tier, lod):
+        return " ".join(filter(None, (variants.TIER_LABELS.get(tier, "Raw" if tier == "raw" else ""),
+                                      f"LOD{lod}" if lod is not None else "")))
+
+    return dict(modelTier=new[0], previous=label(*old), label=label(*new))
 
 
 def plan_upgrade(obj, paths, req):
@@ -589,7 +643,7 @@ def plan_upgrade(obj, paths, req):
     texture_k = edge // 1024
     for mat in _upgrade_materials(obj, req):
         origin = texture_origin(obj, mat)
-        bindings = _bindings(obj, mat)
+        bindings = texture_bindings(obj, mat)
         required = upgrade_members(bindings, texture_k)
         matches = match_upgrade_members(required, files)
         missing.extend(sorted(required - matches.keys()))

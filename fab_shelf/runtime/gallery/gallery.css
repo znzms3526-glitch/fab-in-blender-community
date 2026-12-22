@@ -172,3 +172,12 @@ main:has(> #localSources:not([hidden])):has(> #bridgeBanner:not([hidden])){grid-
  .inspect-body{grid-template-columns:1fr}
  .inspect-body img{max-height:28vh}
 }
+#claim .controls{flex-wrap:wrap}
+#claim label{gap:12px}
+#claim select{max-width:70%}
+#claim input{accent-color:var(--accent)}
+#claimHint{display:block;color:var(--muted);line-height:1.5}
+#claimProgress{display:block;color:var(--accent);margin:8px 0}
+#claimCounts{color:var(--muted)}
+#manualLinks{margin-top:10px}
+#manualLinks button{overflow-wrap:anywhere;text-align:left}

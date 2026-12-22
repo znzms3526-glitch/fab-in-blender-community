@@ -71,7 +71,7 @@ def run(root, source, package):
     bpy.context.preferences.use_preferences_save = False
     addon = addon_utils.enable("fab_shelf", default_set=True)
     assert Path(addon.__file__).resolve().parent == import_dir/"fab_shelf"
-    assert addon.bl_info["version"] == (0, 15, 3)
+    assert addon.bl_info["version"] == (0, 15, 5)
     cache = root/"cache"
     cache.mkdir()
     prefs = json.loads((source/"preferences.json").read_text(encoding="utf-8-sig"))
@@ -113,7 +113,7 @@ def run(root, source, package):
 
     def show():
         addon._session["proc"] = subprocess.Popen([str(host/"Gallery091.exe"),addon._session["box"].name,
-            str(os.getpid()),str(cache),"0.15.3 QA",str(root/"gallery-profile")], creationflags=subprocess.CREATE_NO_WINDOW)
+            str(os.getpid()),str(cache),"0.15.5 QA",str(root/"gallery-profile")], creationflags=subprocess.CREATE_NO_WINDOW)
 
     with patch.object(addon, "show_gallery", show), patch.object(addon.gallery.Gallery,"api",readonly_api), patch.object(addon.gallery.Gallery,"handle",observe):
         try:

@@ -492,11 +492,29 @@ async function runFixture() {
   await waitFor(() => document.querySelector("#menu").textContent.includes("/ 256 MiB"),
                 "Cover cache popover did not adopt 256 MiB settings");
   document.querySelector("#menu").hidePopover();
-  return {cards: uids.length, cachePreview: true, earlyBatch: true, retry: true, silentHeadChange: true,
+  await verifyFreeScan(false);
+  return {cards: uids.length, cachePreview: true, earlyBatch: true, retry: true, silentHeadChange: true, recentScan:true,
           selection: true, staleSearch: true, refreshedCursor:true, accountWait:true, coverLimit:true,
           autoFileWithSharedImportSettings:true, classification, narrowWidth, rapidPresets:true,
           noUnverifiedSpam:true, rawLock:true, cachedRawLock:true, attachmentDownloadOnly:true, queueManualConflict:true,
           perImportOverride:true, keyboard:true, changedCoverLimit:256};
+}
+async function verifyFreeScan(english){
+  const byId=id=>document.getElementById(id);
+  byId("free").click();
+  await waitFor(()=>!byId("claimRun").disabled && claimIdentity,"Claim progress unavailable");
+  if(byId("claimPreflight").checked)throw Error("Preflight enabled by default");
+  byId("scanMode").value="recent";
+  byId("scanMode").dispatchEvent(new Event("change"));
+  if(byId("claimRun").textContent!==(english?"Claim latest":"检查最近上新并领取"))throw Error("Recent action mislabeled");
+  if(byId("claim").scrollWidth>byId("claim").clientWidth+1)throw Error("Claim form overflow");
+  byId("claimPreflight").click();
+  await byId("claimRun").onclick();
+  await waitFor(()=>!claimRunning&&claimSnapshot?.recentFinished,"Quick scan stalled: "+byId("claimNote").textContent);
+  if(claimSnapshot.pages!==5||claimSnapshot.finished||claimSnapshot.counts.owned!==120||!claimSnapshot.hasOlder)
+    throw Error("Quick scan lost the full checkpoint or page limit");
+  if(english&&/[\u4e00-\u9fa5]/.test(byId("claim").innerText))throw Error("Untranslated claim UI: "+byId("claim").innerText);
+  byId("claimClose").click();
 }
 async function roundTripLanguage() {
   const phase = sessionStorage.getItem("verify-phase");
@@ -514,6 +532,7 @@ async function roundTripLanguage() {
     if ((await verifyNarrow()) !== 720 || (await rpc("settings")).values.coverMiB !== 256) {
       throw Error("English narrow layout or saved cache limit did not survive reload");
     }
+    await verifyFreeScan(true);
     return changeLanguage("zh-CN","chinese");
   }
   if (document.documentElement.lang !== "zh-CN" || !cardText.startsWith("目标：高模 · 4K") || closer !== "关闭") {
@@ -610,6 +629,14 @@ def verify_feed_ui(root):
         op = query["op"]
         if op == "account":
             return dict(uid=account, name="Fixture")
+        if op == "freePage":
+            i=int(query.get("cursor") or "0")
+            assert 0<=i<5
+            return dict(items=[item(i*24+j) for j in range(24)],next=str(i+1))
+        if op == "ownedBatch":
+            return dict(owned=query["uids"])
+        if op == "submitFree":
+            raise AssertionError("Already owned items must not submit")
         if op == "library":
             if query["query"] == "slow":
                 time.sleep(1)

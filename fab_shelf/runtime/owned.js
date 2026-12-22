@@ -89,13 +89,14 @@ async function runFabRequest(q,metadataSignal) {
     await checkLibraryAccount();
     return {found};
   }
-  if(q.op==="freePage"){
+  async function freePage(range,cursor){
     const p=new URLSearchParams({is_free:"1",sort_by:"-firstPublishedAt"});
-    if(q.range==="quixel")p.set("seller","Quixel Megascans");
-    if(q.cursor)p.set("cursor",q.cursor);
+    if(range==="quixel")p.set("seller","Quixel Megascans");
+    if(cursor)p.set("cursor",cursor);
     const r=await get("/i/listings/search?"+p);
     return {items:r.results.map(x=>({uid:x.uid,title:x.title})),next:r.cursors?.next||""};
   }
+  if(q.op==="freePage")return freePage(q.range,q.cursor);
   async function batchStates(uids){
     const params=new URLSearchParams();
     for(const uid of uids)params.append("listing_ids",uid);
@@ -159,12 +160,23 @@ async function runFabRequest(q,metadataSignal) {
     }
     if(q.op==="ownedBatch"){
       const rows=await batchStates(q.uids);
-      await claimAccount();
-      return {owned:rows.filter(row=>row.acquired).map(row=>row.uid),
+      const result={owned:rows.filter(row=>row.acquired).map(row=>row.uid),
               available:rows.filter(row=>!row.acquired).map(row=>row.uid)};
+      if(q.nextCursor && result.owned.length===q.uids.length){
+        // Only the next public catalog page can overlap the final account guard.
+        const [guard,page]=await Promise.allSettled([claimAccount(),freePage(q.range,q.nextCursor)]);
+        if(guard.status==="rejected")throw guard.reason;
+        if(page.status==="fulfilled")result.nextPage=page.value;
+        else if(page.reason?.message?.includes("HTTP 429"))throw page.reason;
+        // A failed optional read falls back to the usual checkpointed page fetch.
+      }else await claimAccount();
+      return result;
     }
     if(q.op==="checkFree"){
       const value=await ownership();
+      // Split the ordinary submit precheck at the cooldown boundary. This is
+      // provisional only: submitFree must still verify the account before pricing.
+      if(q.prepare===true && value===false)return {status:"awaitAccount"};
       await claimAccount();
       return {status:value===null?"unknown":value?"owned":"available"};
     }
@@ -181,7 +193,10 @@ async function runFabRequest(q,metadataSignal) {
       }
       if(!acceptsBuyerTerms(me,l))return {status:"manual",reason:"terms"};
       const token=()=>document.cookie.split(";").map(c=>c.trim()).find(c=>c.startsWith("fab_csrftoken="))?.slice(14);
-      if(!token())await fetch("/i/csrf",{credentials:"same-origin"});
+      if(!token()){
+        const res=await fetch("/i/csrf",{credentials:"same-origin"});
+        if(!res.ok)throw httpError(res);
+      }
       if(!token())throw Error("Fab 登录验证已过期");
       if(!acceptsBuyerTerms(await claimAccount(),l))return {status:"manual",reason:"terms"};
       offerId=l.offerId;

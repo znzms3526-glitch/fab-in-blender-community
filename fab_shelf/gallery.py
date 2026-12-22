@@ -15,6 +15,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from queue import SimpleQueue
 from urllib.parse import urlsplit
 from urllib.request import Request
 
@@ -124,6 +125,7 @@ def adopt_queue(origin, project):
 class Gallery:
     def __init__(self,cache,box,project=None,manage_auth=False, *, settings=None, switching_from=None, targets=None):
         self.cache,self.box=cache,box
+        self.texture_feedback = SimpleQueue()
         self.project_scope=project
         self.targets=targets
         self.active_document=targets.latest["document"] if targets else None
@@ -1034,7 +1036,9 @@ class Gallery:
                     if q.get("op")=="submitFree":return dict(status="beforeSubmitError",message=message)
                     raise ValueError(message)
             session_probe=q.get("op")=="account" and q.get("allowSignedOut") is True
-            if self.logged_out and q.get("op")!="logout" and not session_probe:raise ValueError("请先登录 Fab")
+            if self.logged_out and q.get("op")!="logout" and not session_probe:
+                if q.get("op")=="submitFree":return dict(status="beforeSubmitError",message="请先登录 Fab")
+                raise ValueError("请先登录 Fab")
             if request_id and self.latest_page!=request_id:raise ValueError("搜索已更新")
             token=uuid.uuid4().hex
             request=dict(q,rid=token)
@@ -1800,15 +1804,22 @@ class Gallery:
         bindings = (q.get("target") or {}).get("bindings")
         return upgrade_members(bindings, target) if bindings is not None else None
 
-    def external_textures(self,record,target,names=None, *, bindings=None, origin=None):
-        from .project_assets import match_upgrade_members, same_upgrade_model
+    def external_textures(self,record,target,names=None, *, bindings=None, origin=None, alternatives=None):
+        from .project_assets import alternate_model, match_upgrade_members, same_upgrade_model
 
         names = catalog.local_files(self.cache,record) if names is None else names
-        if origin and not same_upgrade_model(origin, names):
+        incompatible = origin and not same_upgrade_model(origin, names)
+        if incompatible and alternatives is None:
             return [], [None], 0
         dimensions = self.texture_dimensions(record)
         sizes = {name:dimensions.get(name) for name in names if Path(name).suffix.lower() in catalog.IMAGES}
         chosen = [name for name, size in sizes.items() if size and max(size)==target*1024]
+        if incompatible:
+            if chosen and cached_format(record) == "FBX":
+                option = alternate_model(origin, names, bindings, chosen)
+                if option:
+                    alternatives.append(dict(option, hash=record["hash"]))
+            return [], [None], 0
         coverage = len(chosen)
         if bindings is not None:
             matches = match_upgrade_members(bindings, chosen)
@@ -1816,7 +1827,8 @@ class Gallery:
             chosen = sorted(set(matches.values()))
         return chosen, list(sizes.values()) or [None], coverage
 
-    def variant_copies(self, uid, fmt, target, *, textures=False, verify=False, bindings=None, origin=None):
+    def variant_copies(self, uid, fmt, target, *, textures=False, verify=False, bindings=None, origin=None,
+                       alternatives=None):
         with self.lock:
             records = list(self.local_by_asset.get(uid, {}).values())
         copies = []
@@ -1833,7 +1845,8 @@ class Gallery:
             try:
                 coverage = 0
                 if textures:
-                    chosen, sizes, coverage = self.external_textures(record,target,bindings=bindings,origin=origin)
+                    chosen, sizes, coverage = self.external_textures(
+                        record,target,bindings=bindings,origin=origin,alternatives=alternatives)
                 else:
                     request = self.local_import(record,cached_resolution(record),{"textureK":target,"modelFormat":fmt})
                     sizes = request["source"]["textureSizes"]
@@ -1851,6 +1864,21 @@ class Gallery:
         return min(copies, key=distance, default=None), inspected
 
     def request_variant(self, q, verified=None, *, lookup=None):
+        origin = self.submission_target(q)
+        self.check_submission_project(origin)
+        token = _submission.set((self, origin))
+        try:
+            result = self._request_variant(q, verified, lookup=lookup)
+        finally:
+            _submission.reset(token)
+        # A download can finish long after the initial Blender timer returned.
+        if q.get("action") == "textures" and result.get("state") == "reimport":
+            switch_id = (q.get("target") or {}).get("switchId")
+            if switch_id:
+                self.texture_feedback.put((switch_id, result))
+        return result
+
+    def _request_variant(self, q, verified=None, *, lookup=None):
         if "selection" in q and q.get("action") not in {"textures","repair"}:
             return self.request_selected_variant(q,verified,lookup=lookup)
         if q.get("import") and "project_directory" not in q:
@@ -1878,12 +1906,18 @@ class Gallery:
         if lookup:
             files, account = lookup(asset)
         else:
-            bound = self.api(dict(op="formats", uid=asset["uid"], bindAccount=True))
+            try:
+                bound = self.api(dict(op="formats", uid=asset["uid"], bindAccount=True))
+            except (OSError, ValueError, RuntimeError) as exc:
+                if q.get("action") != "textures":
+                    raise
+                raise ValueError(f"尚未核实线上 {target}K 规格，原材质未改动 · {exc}") from exc
             files = supported_files(bound["files"])
             account = bound["account"]
             if not account:
                 raise ValueError("请先登录 Fab")
         with self.lock:
+            self.check_submission_project(self.submission_target(q))
             return self.resolve_variant(q, asset, fmt, target, files, account)
 
     def selected_variant_rows(self,records,asset,target,recipe,q):
@@ -2153,12 +2187,25 @@ class Gallery:
         textures = q.get("action")=="textures"
         bindings = self.upgrade_bindings(q, target) if textures else None
         if bindings is not None and not bindings:
-            raise ValueError("没有需要切换的 Fab 外部贴图，材质保持当前规格")
+            from .project_assets import upgrade_noop
+            message = upgrade_noop(q["target"]["bindings"], target)
+            return dict(state="unchanged", message=message, notice=message)
+        alternatives = []
         copy, inspected = self.variant_copies(uid,fmt,target,textures=textures,
                                               verify=not q.get("preview"),bindings=bindings,
-                                              origin=q.get("source") if textures else None)
+                                              origin=q.get("source") if textures else None,
+                                              alternatives=alternatives if bindings else None)
         exact = bool(copy and (bindings is None or copy[2] == len(bindings))
                      and all(size and max(size) == target*1024 for size in copy[1]))
+        def reimport(option):
+            label = option["label"]
+            where = "本地" if option.get("hash") else "Fab 标称"
+            message = f"{where} {target}K 属于{label}，当前为{option['previous']}。请从详情另行导入，原材质未改动"
+            return dict(state="reimport", message=message, notice=message, textureK=target, uid=uid,
+                        canCheck=files is None, **option)
+
+        if not exact and alternatives and files is None and not q["target"].get("checkOnline"):
+            return reimport(alternatives[0])
         if not exact and asset.get("uid") and files is None:
             if asset.get("discovery"):
                 raise ValueError("请先通过 Fab 确认入库，再从我的库下载")
@@ -2167,6 +2214,20 @@ class Gallery:
         candidates = [file for file in (files or []) if not exact and file["fmt"] in formats
                       and (not textures or Path(file["name"]).suffix.lower() in catalog.IMAGES | {".zip"})]
         untested = [file for file in candidates if file["uid"] not in inspected]
+        if textures and bindings and fmt == "FBX":
+            # A named Quixel mesh of another tier is a whole-model option, not a texture patch.
+            source = q.get("source") or {}
+            tier = variants.mesh_hint(source.get("modelMember") or source.get("name", ""))
+            if tier and variants.is_quixel_package(source.get("name", "")):
+                for file in list(untested):
+                    other = variants.package_tier(file["name"])
+                    if (file["fmt"] == "FBX" and other and other != tier
+                            and variants.is_quixel_package(file["name"])):
+                        untested.remove(file)
+                        if file["k"] == target:
+                            alternatives.append(dict(fileId=file["uid"], modelTier=other,
+                                previous=variants.TIER_LABELS.get(tier, "Raw"),
+                                label=variants.TIER_LABELS.get(other, "Raw")))
         # A filename is a hint. Try matching and unlabelled originals before a cached fallback.
         likely = [file for file in untested if file["k"] in (0, target)]
         advertised = [file for file in candidates if file["k"] == target]
@@ -2184,8 +2245,12 @@ class Gallery:
             return dict(state="queued", message=message, file=file["uid"])
 
         if textures and not exact:
+            if alternatives:
+                return reimport(alternatives[0])
             from .project_assets import missing_upgrade
 
+            if copy and bindings:
+                raise ValueError(f"当前资产缺少完整的 {target}K 贴图，同一包仅匹配 {copy[2]}/{len(bindings)} 个通道，未修改材质")
             raise missing_upgrade(target)
         if not copy:
             if candidates:
@@ -2985,8 +3050,12 @@ class Gallery:
             with self.settings_lock:return self.save_settings(q)
         if op=="speedTest":return self.speed_test(q.get("proxy",""))
         if op=="freeInfo":
-            account=self.api(dict(op="account"))
-            if self.claims.running:return self.claims.status()
+            with self.library_session_lock:
+                account=self.api(dict(op="account"))
+                self.remember_library_account(account["uid"])
+            if self.claims.running:
+                if self.claims.pause.is_set():raise ValueError("任务正在暂停，请稍后重新打开")
+                return self.claims.status()
             path=self.claims.inspect(account,q["range"],q["tier"])
             return dict(self.claims.status(path),account=account["name"],identity=account["uid"])
         if op=="freeStart":
@@ -2994,7 +3063,8 @@ class Gallery:
                 account=self.api(dict(op="account"))
                 if account["uid"]!=q["identity"]:raise ValueError("账号已切换，请重新打开入库面板")
                 _,revision=self.remember_library_account(account["uid"])
-                return self.claims.start(account,q["range"],q["tier"],bool(q.get("retryOnly")),revision)
+                return self.claims.start(account,q["range"],q["tier"],bool(q.get("retryOnly")),revision,
+                                         mode=q.get("mode","full"),preflight=q.get("preflight") is True)
         if op=="freeStatus":return self.claims.status()
         if op=="freePause":self.claims.pause.set();return self.claims.status()
         if op=="refreshFacets":self.facets.clear();return True

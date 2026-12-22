@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Fab in Blender · Fab 资产库",
     "author": "Fab Shelf",
-    "version": (0, 15, 3),
+    "version": (0, 15, 5),
     "blender": (4, 1, 1),
     "location": "3D 视图 > N 面板 > Fab",
     "description": "在副屏浏览 Fab，下载资产并导入工程或 Blender 资产库",
@@ -682,6 +682,7 @@ def tick():
         if box:
             controller=_session["gallery"]
             controller.register_asset_libraries(asset_library.register)
+            receive_texture_feedback(controller)
             process_closed = _session["proc"].poll() is not None
             if process_closed and not controller.settings["background"]:
                 controller.claims.pause.set()
@@ -766,12 +767,13 @@ def submit_project_requests(context, requests):
 
 def enqueue_project_requests(context, requests):
     if not _session.get("gallery"):open_gallery(context)
+    sync_project_state()
     controller=_session["gallery"]
     requests = [controller.project_request(dict(req, op="get")) for req in requests]
     def submit():
         errors=[]
         for req in requests:
-            try:controller.enqueue(req)
+            try:controller.handle(req)
             except Exception as e:errors.append(str(e))
         return errors
     try:
@@ -788,17 +790,56 @@ def enqueue_project_requests(context, requests):
     bpy.app.timers.register(complete,first_interval=.3)
 
 
+def texture_selection(context):
+    obj = context.active_object
+    mat = obj.active_material if obj else None
+    if not mat:
+        return None
+    return (bpy.data.filepath, context.scene.session_uid, obj.as_pointer(), mat.as_pointer(),
+            obj.get("fab_target"), mat.get("fab_material_target"))
+
+
+def texture_suggestion(context):
+    switch = _session.get("texture_switch")
+    if switch and switch["selection"] == texture_selection(context):
+        return switch.get("result")
+
+
+def receive_texture_feedback(controller):
+    from queue import Empty
+    feedback = getattr(controller, "texture_feedback", None)
+    while feedback is not None:
+        try:
+            switch_id, result = feedback.get_nowait()
+        except Empty:
+            break
+        switch = _session.get("texture_switch")
+        if switch and switch["id"] == switch_id:
+            switch["result"] = result
+            if texture_suggestion(bpy.context):
+                note(result["message"])
+
+
 class FAB_OT_locate(bpy.types.Operator):
     bl_idname="fabshelf.locate"
     bl_label="在资产库中定位"
+    reimport:bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     def execute(self,context):
-        src=project_assets.reference(context.active_object.active_material)
+        obj = context.active_object
+        src=project_assets.reference(obj.active_material if obj else None)
         if not src.get("uid"):return {"CANCELLED"}
+        destination = dict(uid=src["uid"], title=src.get("title") or src["name"])
+        if self.reimport:
+            suggestion = texture_suggestion(context)
+            if not suggestion or suggestion["uid"] != src["uid"]:
+                self.report({"WARNING"}, "当前材质已改变，请重新选择贴图规格")
+                return {"CANCELLED"}
+            destination["reimport"] = suggestion
         def locate(ctx):
             open_gallery(ctx)
             from .catalog import atomic_json
-            atomic_json(Path(_session["box"].name)/("out-"+os.urandom(8).hex()),dict(locate=dict(uid=src["uid"],title=src.get("title") or src["name"])))
+            atomic_json(Path(_session["box"].name)/("out-"+os.urandom(8).hex()),dict(locate=destination))
         after_runtime(context, locate)
         return {"FINISHED"}
 
@@ -808,6 +849,7 @@ class FAB_OT_upgrade(bpy.types.Operator):
     bl_label="切换 Fab 贴图规格"
     resolution:bpy.props.EnumProperty(name="目标分辨率",items=[(str(k),f"{k}K","") for k in (1,2,4,8)],default="4")
     shared:bpy.props.BoolProperty(name="更新共用此材质的物体",default=False)
+    check_online:bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     def invoke(self,context,event):
         return context.window_manager.invoke_props_dialog(self)
@@ -815,6 +857,7 @@ class FAB_OT_upgrade(bpy.types.Operator):
     def draw(self,context):
         self.layout.prop(self,"resolution")
         self.layout.prop(self,"shared")
+        self.layout.label(text=project_text("仅替换兼容贴图，跨精度需另行导入", "Only compatible maps can be swapped"))
         if context.active_object and (mat := context.active_object.active_material):
             count=sum(any(s.material==mat for s in o.material_slots) for o in bpy.data.objects)
             self.layout.label(text=f"当前材质由 {count} 个物体使用")
@@ -834,9 +877,19 @@ class FAB_OT_upgrade(bpy.types.Operator):
             self.report({"INFO"}, "当前材质来自 GLB。请在详情选择对应规格文件包重新导入，原有材质保持不变")
             return {"CANCELLED"}
         try:
-            target = project_assets.capture_texture_target(obj, mat)
-            request = dict(uid=src.get("uid", ""), source=src, k=int(self.resolution), fmt=fmt, action="textures",
+            k = int(self.resolution)
+            bindings = project_assets.texture_bindings(obj, mat)
+            _session.pop("texture_switch", None)
+            if message := project_assets.upgrade_noop(bindings, k):
+                note(message)
+                self.report({"INFO"}, message)
+                return {"FINISHED"}
+            target = project_assets.capture_texture_target(obj, mat, bindings=bindings)
+            target.update(switchId=uuid.uuid4().hex, checkOnline=self.check_online)
+            _session["texture_switch"] = dict(id=target["switchId"], selection=texture_selection(context))
+            request = dict(uid=src.get("uid", ""), source=src, k=k, fmt=fmt, action="textures",
                            target=target, shared=self.shared, **{"import": True})
+            note(f"正在核对 {k}K 贴图与当前材质")
             submit_project_requests(context, [request])
         except (OSError, ValueError, RuntimeError) as e:
             self.report({"ERROR"},str(e))
@@ -1053,6 +1106,17 @@ class FAB_PT_panel(bpy.types.Panel):
                 box.label(text=project_text("换档请在副屏 Bridge 库重新导入", "Choose another resolution in the Bridge library"))
             elif src.get("uid") and (origin.get("modelFormat") or origin.get("fmt")) != "GLB":
                 box.operator("fabshelf.upgrade_textures")
+                if (hint := texture_suggestion(context)) and hint["uid"] == src["uid"]:
+                    k = hint["textureK"]
+                    box.label(text=f"{hint['previous']} → {hint['label']} · {k}K", icon="INFO")
+                    box.label(text=project_text("模型精度不同，原材质未改动", "Different mesh tier. Material unchanged"))
+                    box.operator("fabshelf.locate", text=project_text("查看整包并重新导入", "Review package for reimport"),
+                                 icon="VIEWZOOM").reimport = True
+                    if hint["canCheck"]:
+                        check = box.operator("fabshelf.upgrade_textures",
+                                             text=project_text("联网查找同精度贴图", "Check online for compatible maps"))
+                        check.check_online = True
+                        check.resolution = str(k)
             if src.get("uid"):
                 box.operator("fabshelf.locate",icon="VIEWZOOM")
             folder=project_assets.material_directory(material)
@@ -1062,7 +1126,7 @@ class FAB_PT_panel(bpy.types.Panel):
                 box.operator("wm.path_open",text=project_text("打开项目资产目录","Open project asset folder"),
                              icon="FILE_FOLDER").filepath=str(folder)
         if _session.get("message"):
-            col.label(text=_session["message"])
+            draw_folder_path(col, context, _session["message"])
         if _task and _task.get("paths"):
             col.operator("fabshelf.receive", text="向当前目标导入")
 

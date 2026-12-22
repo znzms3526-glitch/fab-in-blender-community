@@ -105,7 +105,20 @@ window.addEventListener("unhandledrejection",e=>{toast(e.reason.message);e.preve
 chrome.webview.addEventListener("message",async({data})=>{
  if(!data.locate)return;
  for(const dialog of document.querySelectorAll("dialog[open]"))dialog.close();
- scope="local";resetFilters();$("#query").value=data.locate.title;await load();
+ scope="local";resetFilters();$("#query").value=data.locate.title;
+ const loading=load(),generation=version;
+ await loading;
+ if(generation!==version)return;
+ const {uid,reimport}=data.locate;
+ if(reimport){
+   const asset=await rpc("card",{uid});
+   if(generation!==version||asset?.uid!==uid||reimport.uid!==uid)return;
+   if(reimport.hash&&!asset.local.some(file=>file.hash===reimport.hash&&!isAttachment(asset,file))){
+     toast("本地缓存文件已删除，请重新下载");return;
+   }
+   inspectAsset(asset,null,false,null,reimport);
+   return;
+ }
  let tile=$("#grid").querySelector('[data-uid="'+CSS.escape(data.locate.uid)+'"]');
  if(!tile){scope="owned";await load();tile=$("#grid").querySelector('[data-uid="'+CSS.escape(data.locate.uid)+'"]')}
  if(tile){tile.scrollIntoView({block:"center"});tile.focus()}
@@ -176,6 +189,9 @@ function packagePickers(sizePicker,modelPicker){
 }
 function renderDownloads(target,files,submit,preferred,asset,allowImport=false,override=optionalRecipe(asset)){
  if(!files.length){target.append(el("p",null,"此商品无可用的 Blender 格式"));return}
+ if(preferred?.reimportFile&&!files.some(file=>file.uid===preferred.reimportFile)){
+   target.append(el("p",null,"Fab 文件列表已变化，请重新核对规格"));return;
+ }
  const label=el("label","field","可用文件"), select=el("select"), auto=el("option",null,"自动");
  select.append(auto);auto.value="";
  for(const file of files){
@@ -217,6 +233,7 @@ function renderDownloads(target,files,submit,preferred,asset,allowImport=false,o
  if(importButton)actions.append(importButton);
  actions.append(button(allowImport?"仅下载":"加入下载队列",()=>prepare(false),allowImport?"":"primary"));
  select.addEventListener("change",syncFile);
+ if(preferred?.reimportFile){select.value=preferred.reimportFile;syncFile()}
  target.append(labelK,modelLabel,label);
  if(!override.node.isConnected)target.append(override.node);
  target.append(actions);
@@ -478,11 +495,16 @@ function localActions(asset,copy,target,pinned,preferred,conflictHint,override){
    queueMicrotask(()=>custom.ontoggle?.());
  }
 }
-function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
+function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null,reimport=null){
  const dialog=$("#inspect"), spec=dialog.querySelector(".specs"), picture=dialog.querySelector("img");
  const preferred={...selection(a)};
  if(conflictHint?.textureK)preferred.k=conflictHint.textureK;
  if(conflictHint?.modelTier)preferred.modelTier=conflictHint.modelTier;
+ if(reimport){
+   preferred.k=reimport.textureK;
+   preferred.modelTier=reimport.modelTier||preferred.modelTier;
+   preferred.reimportFile=reimport.fileId;
+ }
  dialog.querySelector("h2").textContent=a.title;
  dialog.dataset.uid=a.uid;
  const src=img?.currentSrc||img?.getAttribute("src")||(a.thumb?.startsWith("https://covers.invalid/")?a.thumb:"");
@@ -496,7 +518,10 @@ function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
    return;
  }
  const override=optionalRecipe(a,conflictHint?.recipe);
- const copies=a.local.filter(file=>!isAttachment(a,file));
+ if(reimport)spec.append(el("p","asset-feedback",uiLang==="en"?
+   "Different mesh tier. Import as a separate model. The original stays unchanged.":
+   "模型精度不同。确认导入后将添加独立模型，保留原物体和材质。"));
+ const copies=reimport?.fileId?[]:a.local.filter(file=>!isAttachment(a,file));
  if(copies.length){
    const label=el("label","field","已下载"), files=el("select"), commands=el("div","local-actions");
    files.ariaLabel=tr("已下载");
@@ -505,6 +530,7 @@ function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
      const option=el("option","name",variantLabel(copy));option.value=copy.hash;files.append(option);
    }
    if(conflictHint?.hash&&copies.some(file=>file.hash===conflictHint.hash))files.value=conflictHint.hash;
+   if(reimport?.hash)files.value=reimport.hash;
    const labelK=el("label","field","首选贴图尺寸"), sizePicker=texturePicker(preferred.k);
    const labelTier=el("label","field","首选模型精度"), modelPicker=meshPicker(preferred.modelTier);
    labelTier.append(modelPicker);labelTier.hidden=a.kind!=="3d-model";
@@ -520,6 +546,9 @@ function inspectAsset(a,img,requestedUnavailable=false,conflictHint=null){
    label.append(files);labelK.append(sizePicker);
    spec.append(label,labelK,labelTier,commands);
    files.onchange();
+   if(reimport?.hash&&sizePicker.value!==String(preferred.k)){
+     sizePicker.value=String(preferred.k);update();
+   }
  }
  if(!a.localOnly && !a.discovery){
    const target=el("div","remote-files");
@@ -747,7 +776,7 @@ function updateLibrarySession(session){
  if(alreadyLoaded){
    choices.clear();options.clear();variantNotices.clear();
    batchAssets.clear();selecting=false;batchPlan=null;
-   claimIdentity="";claimRunning=false;
+   ++claimToken;clearInterval(claimTimer);claimIdentity="";claimRunning=false;
    for(const element of document.querySelectorAll("#inspect[open],#claim[open],#batch[open],#fabFiles[open],#variantConfirm[open]"))element.close();
    $("#menu").hidePopover();
    $("#free").textContent=tr("一键免费入库");
@@ -1748,54 +1777,120 @@ const claimReasons={
  terms:"需确认适用条款",
  no_free_offer:"当前许可无可直接领取的零元报价"
 };
+let claimSnapshot=null,claimBusy=false,claimPoll=false;
+function updateClaimControls(){
+ const r=claimSnapshot||{},c=r.counts||{},recent=$("#scanMode").value==="recent";
+ const limited=Math.max(0,Math.ceil((r.retryAt||r.cooldownUntil||0)-Date.now()/1000));
+ const blocked=claimBusy||(!claimRunning&&(!claimIdentity||limited>0));
+ $("#claimHint").textContent=tr(recent?"按首次发布时间检查前 5 页并领取，旧商品转免费请用完整扫描。":"检查全部免费商品，暂停后可从断点继续。");
+ $("#claimRun").textContent=tr(claimRunning?"暂停入库":recent?
+    (r.recentPages&&!r.recentFinished?"继续最近上新":"检查最近上新并领取"):
+    (r.finished?"重新完整扫描":r.fullStarted?"继续完整扫描":"开始完整扫描"));
+ $("#claimRun").disabled=blocked;
+ for(const id of ["#range","#license","#scanMode","#claimPreflight"])$(id).disabled=claimRunning||claimBusy;
+ for(const id of ["#retryFailed","#reclaim"]){
+    $(id).hidden=claimRunning||!(c.manual||c.verify||c.retry);
+    $(id).disabled=blocked;
+ }
+ const seconds=limited>0?" · "+limited+" "+tr("秒"):"";
+ if(limited>0)$("#claimNote").textContent=tr("Fab 限流，等待恢复")+seconds;
+}
 function showClaim(r){
  const finished=claimRunning&&!r.running;
+ claimSnapshot=r;
  claimRunning=r.running;const c=r.counts||{};
  if(r.identity)claimIdentity=r.identity;
+ if(r.running){
+   $("#range").value=r.scope;$("#license").value=r.tier;
+   if(["full","recent"].includes(r.mode))$("#scanMode").value=r.mode;
+   $("#claimPreflight").checked=!!r.preflight;
+ }
  $("#account").textContent=tr("当前账号 · "+(r.account||""));
- $("#claimCounts").textContent=tr("新增 "+(c.added||0)+"　已拥有 "+(c.owned||0)+"　已核验拥有 "+(c.confirmed||0)+"　待核验 "+(c.verify||0)+"　待重试 "+(c.retry||0)+"　需到 Fab 手动处理 "+(c.manual||0)+"　已发现，待核对 "+(c.pending||0));
- $("#claimNote").textContent=tr(r.message||(r.running?"正在后台处理，关闭面板后继续。":(c.retry||c.verify)?"所有权未确认的资产可在官网核对。点击“仅重试异常项”可重新检查，已提交的条目只核验结果。":r.finished?"本轮扫描完成。":""));
- const details=$("#manualLinks"), links=details.querySelector("div");
+ $("#claimProgress").textContent=r.mode&&["full","recent"].includes(r.mode)?
+   [tr("已扫描页数")+" "+(r.pages||0),tr("本轮发现")+" "+(r.seen||0),tr("本轮新增")+" "+(r.newAdds||0)].join("  ·  "):"";
+ $("#claimCounts").textContent=tr("累计记录")+" · "+tr("新增 "+(c.added||0)+"　已拥有 "+(c.owned||0)+"　已核验拥有 "+(c.confirmed||0)+"　待核验 "+(c.verify||0)+"　待重试 "+(c.retry||0)+"　需到 Fab 手动处理 "+(c.manual||0)+"　已发现，待核对 "+(c.pending||0));
+ const scanNote=r.mode==="recent"&&r.recentFinished?(r.hasOlder?"已检查最近 5 页，仍有更早商品。":"最近上新检查完成。"):
+    r.mode==="verify"?"核验结束，未提交领取。":r.mode==="reclaim"?"已处理本轮重试。":r.finished&&r.mode!=="recent"?"本轮扫描完成。":"";
+ const attention=c.retry||c.verify||c.manual?"只核验不会提交。重新领取会再次检查所有权、许可和价格。":"";
+ $("#claimNote").textContent=r.message?tr(r.message):r.running?tr("正在后台处理，关闭面板后继续。"):[scanNote,attention].filter(Boolean).map(tr).join(" ");
+ const details=$("#manualLinks"),links=details.querySelector("div");
  details.hidden=!r.manual?.length;links.replaceChildren();
  for(const asset of r.manual||[]){
    links.append(button(asset.title+" ↗",()=>rpc("viewListing",{uid:asset.uid})));
-   if(asset.status==="manual"){
-     links.append(el("small",null,claimReasons[asset.reason]||"打开 Fab 查看具体要求"));
-   }
+   if(asset.status==="manual")links.append(el("small",null,claimReasons[asset.reason]||"打开 Fab 查看具体要求"));
  }
- $("#retryFailed").hidden=r.running||!(c.manual||c.verify||c.retry);
- $("#claimRun").disabled=false;
- $("#claimRun").textContent=tr(r.running?"暂停入库":r.finished?"重新扫描":Object.keys(c).length?"继续入库":"开始入库");
  $("#free").textContent=tr(r.running?"免费入库中…":"一键免费入库");
- $("#range").disabled=$("#license").disabled=r.running;
- if(r.running){$("#range").value=r.scope;$("#license").value=r.tier}
+ updateClaimControls();
  if(finished){watchLibrarySession();scheduleSidebar()}
 }
 async function claimInfo(){
- const token=++claimToken;$("#claimRun").disabled=true;claimIdentity="";$("#claimNote").textContent=tr("正在读取账号与进度…");
- try{const r=await rpc("freeInfo",{range:$("#range").value,tier:$("#license").value});if(token===claimToken)showClaim(r)}
- catch(e){if(token===claimToken)$("#claimNote").textContent=tr(e.message)}
+ const token=++claimToken;claimIdentity="";claimSnapshot=null;claimBusy=false;
+ $("#claimNote").textContent=tr("正在读取账号与进度…");
+ $("#account").textContent=$("#claimCounts").textContent=$("#claimProgress").textContent="";
+ $("#manualLinks").hidden=true;
+ updateClaimControls();
+ try{
+   const r=await rpc("freeInfo",{range:$("#range").value,tier:$("#license").value});
+   if(token!==claimToken)return;
+   $("#scanMode").value=r.finished||(!r.fullStarted&&r.recentPages&&!r.recentFinished)?"recent":"full";
+   showClaim(r);
+ }catch(e){if(token===claimToken)$("#claimNote").textContent=tr(e.message)}
 }
-$("#free").onclick=()=>{$("#claim").showModal();claimInfo();clearInterval(claimTimer);claimTimer=setInterval(async()=>{
- if(claimRunning){const r=await rpc("freeStatus");showClaim(r);if(!r.running)claimInfo()}
-},2000)};
+async function pollClaim(){
+ if(claimBusy||claimPoll)return;
+ if(!claimRunning){
+   if(claimSnapshot?.cooldownUntil){
+     if(claimSnapshot.cooldownUntil*1000<=Date.now())showClaim({...claimSnapshot,cooldownUntil:0});
+     else updateClaimControls();
+   }
+   return;
+ }
+ const token=claimToken;
+ claimPoll=true;
+ try{
+   const r=await rpc("freeStatus");
+   if(token!==claimToken)return;
+   showClaim(r);
+   if(!r.running&&!claimIdentity)await claimInfo();
+ }catch(e){if(token===claimToken)$("#claimNote").textContent=tr(e.message)}
+ finally{claimPoll=false}
+}
+$("#free").onclick=()=>{
+ $("#claim").showModal();$("#claimPreflight").checked=false;clearInterval(claimTimer);
+ claimInfo();claimTimer=setInterval(pollClaim,1200);
+};
 $("#range").onchange=$("#license").onchange=claimInfo;
-$("#claimRun").onclick=async()=>{
- $("#claimRun").disabled=true;
- try{showClaim(await rpc(claimRunning?"freePause":"freeStart",{identity:claimIdentity,range:$("#range").value,tier:$("#license").value}))}
- catch(e){$("#claimNote").textContent=tr(e.message);$("#claimRun").disabled=false}
-};
-$("#retryFailed").onclick=async()=>{
- $("#retryFailed").disabled=true;
- try{showClaim(await rpc("freeStart",{identity:claimIdentity,range:$("#range").value,tier:$("#license").value,retryOnly:true}))}
- catch(e){$("#claimNote").textContent=tr(e.message)}finally{$("#retryFailed").disabled=false}
-};
+$("#scanMode").onchange=updateClaimControls;
+async function claimAction(mode){
+ if(claimBusy||(!claimRunning&&!claimIdentity))return;
+ if(mode==="reclaim"){
+    const c=claimSnapshot.counts;
+    const count=(c.verify||0)+(c.manual||0)+(c.retry||0);
+    if(!confirm(tr("重新领取异常项")+" ("+count+")\n"+tr("仅在 Fab 明确未拥有且符合条件时重新提交。")))return;
+ }
+ const token=++claimToken;
+ claimBusy=true;updateClaimControls();
+ try{
+   const r=await rpc(claimRunning?"freePause":"freeStart",{identity:claimIdentity,range:$("#range").value,
+                tier:$("#license").value,mode,preflight:$("#claimPreflight").checked});
+   if(token===claimToken){
+     claimBusy=false;showClaim(r);
+     if(!r.running&&!claimIdentity)await claimInfo();
+   }else if(!$("#claim").open&&r.running){claimRunning=true;monitorClaimButton()}
+ }catch(e){if(token===claimToken)$("#claimNote").textContent=tr(e.message)}
+ finally{if(token===claimToken){claimBusy=false;updateClaimControls()}}
+}
+$("#claimRun").onclick=()=>claimAction($("#scanMode").value);
+$("#retryFailed").onclick=()=>claimAction("verify");
+$("#reclaim").onclick=()=>claimAction("reclaim");
 $("#claimClose").onclick=()=>$("#claim").close();
 function monitorClaimButton(){
  clearInterval(claimTimer);
  if(!claimRunning)return;
  claimTimer=setInterval(async()=>{
-   const r=await rpc("freeStatus");claimRunning=r.running;
+   const token=claimToken,r=await rpc("freeStatus");
+   if(token!==claimToken||$("#claim").open)return;
+   claimRunning=r.running;
    $("#free").textContent=tr(r.running?"免费入库中…":"一键免费入库");
    if(!r.running){clearInterval(claimTimer);watchLibrarySession();scheduleSidebar()}
  },3000);

@@ -105,7 +105,19 @@
 <section data-tab="诊断" hidden><pre id="diag"></pre><button id="copyDiag">复制脱敏诊断</button></section>
 <section data-tab="导入" id="importSettingsPage" hidden></section>
 <footer><span id="prefMsg" role="status"></span><button id="prefReset">本页默认值</button><button id="prefSave" class="primary">保存设置</button></footer></dialog>
-<dialog id="claim"><h2>免费资产入库</h2><p id="account"></p><label>范围 <select id="range"><option value="quixel" selected>Quixel Megascans</option><option value="all">全部免费资产</option></select></label><label>许可 <select id="license"><option value="personal">个人</option><option value="professional">专业</option></select></label><p>仅处理所选许可下可直接领取的零元报价。限免结账、合集和需确认条款的条目留待官网处理。</p><div id="claimCounts"></div><details id="manualLinks" hidden><summary>需在官网核对的资产（最近 12 项）</summary><div></div></details><p id="claimNote" role="status"></p><div class="controls"><button id="claimRun" class="primary">开始入库</button><button id="retryFailed" hidden>仅重试异常项</button><button id="claimClose">关闭</button></div></dialog>
+<dialog id="claim">
+  <h2>免费资产入库</h2><p id="account"></p>
+  <label>范围 <select id="range"><option value="quixel" selected>Quixel Megascans</option><option value="all">全部免费资产</option></select></label>
+  <label>许可 <select id="license"><option value="personal">个人</option><option value="professional">专业</option></select></label>
+  <label>扫描方式 <select id="scanMode"><option value="full">完整扫描</option><option value="recent">最近上新 · 前 5 页</option></select></label>
+  <small id="claimHint"></small>
+  <label for="claimPreflight">等待时预读下一件或下一页（实验）<input id="claimPreflight" type="checkbox"></label>
+  <p>仅处理所选许可下可直接领取的零元报价。限免结账、合集和需确认条款的条目留待官网处理。</p>
+  <strong id="claimProgress"></strong><div id="claimCounts"></div>
+  <details id="manualLinks" hidden><summary>需在官网核对的资产（最近 12 项）</summary><div></div></details>
+  <p id="claimNote" role="status"></p>
+  <div class="controls"><button id="claimRun" class="primary">开始入库</button><button id="retryFailed" hidden>只核验异常项</button><button id="reclaim" hidden>重新领取异常项</button><button id="claimClose">关闭</button></div>
+</dialog>
 <div id="menu" popover></div><div id="toast" role="status"></div>
 <script src="i18n.js"></script><script src="browser.js"></script><script src="bridge.js"></script><script src="gallery.js"></script><script src="settings.js"></script></body></html>
 

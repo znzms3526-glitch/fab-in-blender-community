@@ -172,6 +172,56 @@ def check_cached_matches(root, source, target, members, pixels):
         app.join()
 
 
+def check_texture_outcomes(root):
+    cache, box = root / "switch-cache", root / "switch-box"
+    box.mkdir()
+    low, mid = "stone_slate_xiwlbfb_low", "stone_slate_xiwlbfb_mid"
+    current = low + "_1K_Normal.png"
+    target = mid + "_2K_Normal.png"
+    source = dict(uid="slate", name=low + ".zip", fmt="FBX", modelMember=low + ".fbx")
+    binding = [["image"], "Normal", "", "", current, "", "", False, [1024, 1024], "owned"]
+    q = dict(uid="slate", source=source, action="textures", fmt="FBX", textureK=2,
+             target=dict(bindings=[binding], switchId="latest"), **{"import": True})
+    pixels = png_bytes(2048, 2048, (80, 90, 100))
+    app = gallery.Gallery(cache, box)
+    try:
+        def no_network(query):
+            raise AssertionError(query)
+        app.api = no_network
+        assert "已是 1K" in app.request_variant(dict(q, textureK=1))["message"]
+        assert "没有可切换" in app.request_variant(dict(q, target=dict(bindings=[])))["message"]
+        assert project_assets.alternate_model(source, ["unrelated_mid.fbx"], [current], [target]) is None
+        assert project_assets.alternate_model(source, [mid+".fbx"], [current], ["wrong.png"]) is None
+        assert project_assets.alternate_model(source, [mid+".fbx"], [current], [target, target]) is None
+        assert not project_assets.match_upgrade_members([current], [target])
+        remote = dict(uid="other-model", format="fbx", name=mid+".zip", bytes=1234)
+        app.api = lambda query: dict(files=[remote], account="test")
+        result = app.request_variant(q)
+        assert result["state"] == "reimport" and result["fileId"] == remote["uid"], result
+        assert not app.jobs and app.texture_feedback.get_nowait() == ("latest", result)
+        record = write_zip_package(cache, mid+".zip", {mid+".fbx": b"fbx", target: pixels},
+                                   uid="slate", fmt="fbx")
+        app.record_local(record)
+        app.api = no_network
+        hint = app.request_variant(q)
+        assert hint["state"] == "reimport" and hint["hash"] == record["hash"] and hint["canCheck"], hint
+        assert not list(box.glob("*.json"))
+        def offline(query):
+            raise OSError("offline")
+        app.api = offline
+        expect_error(lambda: app.request_variant(dict(q, target=dict(q["target"], checkOnline=True))), "尚未核实线上")
+        app.api = no_network
+        good = write_zip_package(cache, "independent_2K.zip", {low+"_2K_Normal.png": pixels},
+                                 uid="slate", fmt="texture-set")
+        app.record_local(good)
+        assert app.request_variant(q)["state"] == "cached"
+        task, = box.glob("*.json")
+        assert json.loads(task.read_text(encoding="utf8"))["hash"] == good["hash"]
+    finally:
+        app.close()
+        app.join()
+
+
 def check_bridge(root):
     cache = root / "cache"
     folder = root / "Bridge" / "Wood"
@@ -224,5 +274,6 @@ def check_bridge(root):
 with TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix="u15-") as scratch:
     root = Path(scratch)
     check_upgrade(root)
+    check_texture_outcomes(root)
     check_bridge(root)
 print("FAB_015_UPGRADE_PASS", bpy.app.version_string)

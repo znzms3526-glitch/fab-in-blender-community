@@ -81,9 +81,6 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as td, ThreadPoolExe
     task=FreeTask(stub)
     def reconcile(q):
         if q["op"]=="ownedBatch":return {"owned":[]}
-        if q["op"]=="submitFree":
-            assert q["uid"]=="0" and q["recheckOwnership"]
-            return {"status":"readSeparately"}
         assert q["op"]=="checkFree",q
         return {"status":{"0":"available","1":"owned","2":"owned"}[q["uid"]]}
     stub.api=reconcile
@@ -97,7 +94,7 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as td, ThreadPoolExe
         return {"status":"added"}
 
     stub.api=retry_confirmed_absence
-    task.start(me,"quixel","personal",True);wait()
+    task.start(me,"quixel","personal",mode="reclaim");wait()
     assert task.status()["counts"]=={"owned":21,"added":2,"confirmed":1}
     pages=[]
     def outage(q):

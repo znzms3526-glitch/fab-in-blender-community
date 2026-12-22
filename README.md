@@ -8,6 +8,13 @@ Browse Fab from a separate Blender companion window, claim free assets on Fab, o
 
 **[下载 Windows 插件 / Download for Windows](https://github.com/znzms3526-glitch/fab-in-blender-community/releases/latest)** · [使用说明](使用说明.md) · [报告问题 / Report an issue](https://github.com/znzms3526-glitch/fab-in-blender-community/issues)
 
+## 0.15.5 免费入库提速与贴图切换修复
+
+- 在「我的 Fab 库 → 一键免费入库」选择「最近上新」，只检查按首次发布时间排序的前 5 页。首次入库、查找后来转免费的老商品时用「完整扫描」。两种扫描各自保留进度。
+- 可选「等待时预读下一件或下一页（实验）」。默认关闭。开启后可以提前查询，仍逐件核对账号、所有权、零元报价和适用条款，逐件提交。
+- 「只核验异常项」只查领取结果。「重新领取异常项」需要再次确认。连续 3 笔提交未确认时会集中复查，仍未确认就暂停新增。
+- 修复模型切换贴图分辨率时的误报。同精度的兼容贴图可以原位替换。若目标包包含另一档模型，确认后另行导入，原物体和材质保留。
+
 ## 0.15.3 导入设置、目录和贴图
 
 - 素材详情可以临时开启全局默认关闭的通道。下载 ZIP 的共享目录与当前工程解包素材的位置分别显示，可直接选择文件夹。
